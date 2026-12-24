@@ -4,19 +4,28 @@ import {
   AlertTriangle,
   BookOpen,
   Check,
+  ChevronDown,
+  Clock,
   Copy,
-  Database,
   ExternalLink,
   History,
   MessageSquarePlus,
+  Minus,
   Send,
-  Sparkles,
+  ShieldAlert,
   Square,
   ThumbsDown,
   ThumbsUp,
   Trash2,
   X,
 } from 'lucide-react'
+import AssistantLogo from './AssistantLogo'
+import MarkdownContent, { InlineMarkdown } from './MarkdownContent'
+import {
+  formatINR,
+  formatINRInText,
+  presentAssistantMessage,
+} from '../utils/assistantPresentation'
 
 const API = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 const SESSION_STORAGE_KEY = 'quantedge_assistant_session'
@@ -40,53 +49,243 @@ function getOrCreateSessionId() {
 
 const GENERAL_STARTERS = [
   'Explain how NIFTY 50 works.',
-  'What is RSI and how do traders interpret it?',
+  'Explain RSI in simple terms.',
+  'What does QuantEdge confidence mean?',
+  'Compare RELIANCE and TCS.',
   'Explain fundamental vs technical analysis.',
-  'How does QuantEdge generate BUY, SELL, or HOLD signals?',
 ]
 
-function buildStockStarters(symbol) {
+function buildContextStarters(symbol) {
   if (!symbol) return GENERAL_STARTERS
   const compareTarget = symbol === 'TCS' ? 'INFY' : 'TCS'
   return [
-    `Analyze ${symbol} using its current data and signal.`,
-    `Why is ${symbol} showing its current QuantEdge prediction?`,
-    `What do ${symbol}'s technical indicators and key stats show?`,
-    `Compare ${symbol} and ${compareTarget} over 1Y.`,
+    `Analyze ${symbol}.`,
+    `Explain ${symbol}'s current prediction.`,
+    `What do ${symbol}'s technical indicators show?`,
+    `Compare ${symbol} and ${compareTarget}.`,
+    'Explain RSI in simple terms.',
   ]
 }
 
-function renderFormattedText(text) {
-  if (!text) return null
-  return text.split(/\n{2,}/).map((block, bIdx) => {
-    const lines = block.split('\n').filter((line) => line.trim().length > 0)
-    const isList = lines.length > 0 && lines.every((l) => /^[-*•]\s+/.test(l.trim()))
-    if (isList) {
-      return (
-        <ul key={bIdx} className="aq-msg-list">
-          {lines.map((line, lIdx) => (
-            <li key={lIdx}>{line.trim().replace(/^[-*•]\s+/, '')}</li>
-          ))}
-        </ul>
-      )
-    }
-    return (
-      <p key={bIdx} className="aq-msg-paragraph">
-        {lines.join(' ')}
-      </p>
+function ToneIcon({ tone }) {
+  if (tone === 'positive') return <span className="aq-tone-glyph" aria-hidden="true">▲</span>
+  if (tone === 'negative') return <span className="aq-tone-glyph" aria-hidden="true">▼</span>
+  if (tone === 'warning') return <span className="aq-tone-glyph" aria-hidden="true">◆</span>
+  return null
+}
+
+function AssistantMessageView({ message }) {
+  if (message.isStreaming) {
+    return message.content ? (
+      <div className="aq-stream-body">
+        <MarkdownContent text={message.content} />
+        <span className="aq-stream-cursor" aria-hidden="true" />
+      </div>
+    ) : (
+      <div className="aq-thinking-row">
+        <span className="aq-pulse-dot" aria-hidden="true" />
+        <span>
+          {message.structured_content?.tool_traces?.length > 0
+            ? 'Synthesizing live QuantEdge data...'
+            : 'Researching QuantEdge data...'}
+        </span>
+      </div>
     )
-  })
+  }
+
+  const view = presentAssistantMessage(message)
+
+  if (view.mode === 'concise') {
+    return (
+      <div className="aq-concise-answer">
+        <MarkdownContent text={view.bodyText} />
+        {view.riskItems.length > 0 && (
+          <div className="aq-risks-card" role="note" aria-label="Policy notice">
+            <div className="aq-block-title">
+              <ShieldAlert size={13} />
+              <span>Notice</span>
+            </div>
+            <ul className="aq-clean-list">
+              {view.riskItems.map((item, idx) => (
+                <li key={idx}>
+                  <InlineMarkdown text={item} />
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  return (
+    <div className="aq-structured-answer">
+      {/* A. Quick Takeaway */}
+      {view.takeaway && (
+        <section className="aq-takeaway-card" aria-label="Quick Takeaway">
+          <div className="aq-eyebrow">Quick Takeaway</div>
+          <p className="aq-takeaway-text">{view.takeaway}</p>
+        </section>
+      )}
+
+      {/* B. Important Numbers (compact cards or multi-stock comparison table) */}
+      {Array.isArray(view.comparisonRows) && view.comparisonRows.length >= 2 ? (
+        <section className="aq-block-section" aria-label="Side-by-side comparison">
+          <div className="aq-eyebrow">Important Numbers</div>
+          <div className="aq-compare-wrap">
+            <table className="aq-compare-table">
+              <thead>
+                <tr>
+                  <th>Stock</th>
+                  <th>Price</th>
+                  <th>Return</th>
+                  <th>Signal</th>
+                  <th>RSI</th>
+                  <th>P/E</th>
+                </tr>
+              </thead>
+              <tbody>
+                {view.comparisonRows.map((row) => {
+                  const retTone =
+                    row.period_return_pct > 0
+                      ? 'positive'
+                      : row.period_return_pct < 0
+                      ? 'negative'
+                      : 'neutral'
+                  return (
+                    <tr key={row.symbol}>
+                      <td>
+                        <strong>{row.symbol}</strong>
+                        {row.is_stale && <span className="aq-stale-mini">Stale</span>}
+                      </td>
+                      <td>{row.current_price != null ? formatINR(row.current_price) : '—'}</td>
+                      <td className={`aq-tone-${retTone}`}>
+                        {row.period_return_pct != null
+                          ? `${row.period_return_pct >= 0 ? '▲ +' : '▼ '}${row.period_return_pct.toFixed(2)}%`
+                          : '—'}
+                      </td>
+                      <td>
+                        <span className={`aq-signal-pill tone-${row.decision?.toLowerCase() || 'neutral'}`}>
+                          {row.decision || '—'}
+                        </span>
+                      </td>
+                      <td>{row.rsi_14 != null ? row.rsi_14.toFixed(1) : '—'}</td>
+                      <td>{row.pe_ratio != null ? row.pe_ratio.toFixed(1) : '—'}</td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      ) : view.metrics.length > 0 ? (
+        <section className="aq-block-section" aria-label="Important Numbers">
+          <div className="aq-eyebrow">Important Numbers</div>
+          <div className="aq-metrics-grid">
+            {view.metrics.map((item, idx) => (
+              <div key={idx} className={`aq-metric-card tone-${item.tone}`}>
+                <div className="aq-metric-label">
+                  <span>{item.label}</span>
+                  {item.isStale && <span className="aq-stale-badge">STALE</span>}
+                </div>
+                <div className="aq-metric-value">
+                  <ToneIcon tone={item.tone} />
+                  <span>{item.value}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      ) : null}
+
+      {/* C. What This Means */}
+      {view.meaningItems.length > 0 && (
+        <section className="aq-block-section aq-meaning-box" aria-label="What This Means">
+          <div className="aq-eyebrow">What This Means</div>
+          <ul className="aq-clean-list">
+            {view.meaningItems.map((item, idx) => (
+              <li key={idx}>
+                <InlineMarkdown text={item} />
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {/* D. Risks to Consider */}
+      {view.riskItems.length > 0 && (
+        <section className="aq-risks-card" aria-label="Risks to Consider">
+          <div className="aq-block-title">
+            <AlertTriangle size={13} />
+            <span>Risks to Consider</span>
+          </div>
+          <ul className="aq-clean-list">
+            {view.riskItems.map((item, idx) => (
+              <li key={idx}>
+                <InlineMarkdown text={item} />
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {/* E. Detailed Analysis (collapsed by default for progressive disclosure) */}
+      {(view.detailSections.length > 0 || view.analysisSteps.length > 0) && (
+        <details className="aq-details-accordion">
+          <summary className="aq-details-summary">
+            <span>Detailed analysis &amp; verification steps</span>
+            <ChevronDown size={14} className="aq-details-chevron" />
+          </summary>
+          <div className="aq-details-body">
+            {view.detailSections.map((sec, sIdx) => (
+              <div key={sIdx} className="aq-detail-section">
+                <h5 className="aq-detail-heading">{sec.heading}</h5>
+                <MarkdownContent text={sec.content} />
+              </div>
+            ))}
+            {view.analysisSteps.length > 0 && (
+              <div className="aq-steps-wrap">
+                <div className="aq-eyebrow">Checks Run</div>
+                <ul className="aq-steps-list">
+                  {view.analysisSteps.map((stepText, idx) => (
+                    <li key={idx}>{stepText}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        </details>
+      )}
+
+      {/* F. Data Freshness Badge (when timestamp/stale applies) */}
+      {(view.freshnessTimestamp || view.isStale) && (
+        <div className={`aq-freshness-row ${view.isStale ? 'is-stale' : ''}`}>
+          <Clock size={11} />
+          <span>
+            {view.isStale
+              ? `Delayed / Stale data (${view.freshnessTimestamp || 'check date'})`
+              : `Data as of ${formatINRInText(view.freshnessTimestamp)}`}
+          </span>
+        </div>
+      )}
+    </div>
+  )
 }
 
 export default function AskQuantEdgePanel({
   selectedSymbol,
   chartRange,
   chartType,
-  mode = 'page', // 'page' | 'drawer'
+  initialHealth = null,
+  onHealthUpdate,
+  onMinimize,
   onClose,
+  isOpen = true,
+  composerInputRef,
+  onWorkStateChange,
 }) {
   const [sessionId] = useState(() => getOrCreateSessionId())
-  const [health, setHealth] = useState(null)
+  const [health, setHealth] = useState(initialHealth)
   const [conversations, setConversations] = useState([])
   const [activeConvId, setActiveConvId] = useState(null)
   const [messages, setMessages] = useState([])
@@ -107,19 +306,33 @@ export default function AskQuantEdgePanel({
     'X-Assistant-Session': sessionId,
   }
 
+  // Inform floating container whether hiding/closing on outside click is safe
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, streaming])
+    onWorkStateChange?.(messages.length > 0 || Boolean(input.trim()) || streaming)
+  }, [messages.length, input, streaming, onWorkStateChange])
+
+  useEffect(() => {
+    if (isOpen) {
+      endRef.current?.scrollIntoView({ behavior: 'smooth' })
+    }
+  }, [messages, streaming, isOpen])
 
   useEffect(() => {
     let active = true
     fetch(`${API}/api/assistant/health`)
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (active) setHealth(data)
+        if (active && data) {
+          setHealth(data)
+          onHealthUpdate?.(data)
+        }
       })
       .catch(() => {
-        if (active) setHealth({ status: 'unreachable', detail: 'Assistant service unreachable.' })
+        if (active) {
+          const fallback = { status: 'unreachable', detail: 'Assistant service unreachable.' }
+          setHealth(fallback)
+          onHealthUpdate?.(fallback)
+        }
       })
 
     fetch(`${API}/api/assistant/conversations`, {
@@ -134,7 +347,7 @@ export default function AskQuantEdgePanel({
     return () => {
       active = false
     }
-  }, [sessionId])
+  }, [sessionId, onHealthUpdate])
 
   const refreshConversations = async () => {
     try {
@@ -146,7 +359,7 @@ export default function AskQuantEdgePanel({
         if (Array.isArray(list)) setConversations(list)
       }
     } catch {
-      // ignore background refresh error
+      // background refresh failure is non-fatal
     }
   }
 
@@ -194,6 +407,7 @@ export default function AskQuantEdgePanel({
     setError(null)
     setLastFailedPrompt(null)
     setShowHistory(false)
+    composerInputRef?.current?.focus()
   }
 
   const stopStreaming = () => {
@@ -204,6 +418,13 @@ export default function AskQuantEdgePanel({
     setStreaming(false)
   }
 
+  const handleInputChange = (e) => {
+    setInput(e.target.value)
+    const el = e.target
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 120)}px`
+  }
+
   const sendMessage = async (promptText) => {
     const trimmed = (promptText ?? input).trim()
     if (!trimmed || streaming) return
@@ -211,6 +432,9 @@ export default function AskQuantEdgePanel({
     setError(null)
     setLastFailedPrompt(null)
     setInput('')
+    if (composerInputRef?.current) {
+      composerInputRef.current.style.height = 'auto'
+    }
 
     const tempUserId = `user_${Date.now()}`
     const tempAssistantId = `asst_${Date.now()}`
@@ -235,7 +459,7 @@ export default function AskQuantEdgePanel({
           message: trimmed,
           stream: true,
           context: {
-            page: mode === 'page' && !selectedSymbol ? 'assistant' : 'stock_detail',
+            page: 'stock_detail',
             selected_symbol: selectedSymbol || null,
             chart_range: chartRange || null,
             chart_type: chartType || null,
@@ -361,6 +585,16 @@ export default function AskQuantEdgePanel({
     }
   }
 
+  const handlePanelKeyDown = (e) => {
+    if (e.key === 'Escape') {
+      if (showHistory) {
+        setShowHistory(false)
+      } else {
+        onClose?.()
+      }
+    }
+  }
+
   const handleCopy = async (id, text) => {
     try {
       await navigator.clipboard.writeText(text)
@@ -371,19 +605,6 @@ export default function AskQuantEdgePanel({
       setSrAnnouncement('Unable to copy response.')
     }
   }
-
-  const handlePanelKeyDown = (e) => {
-    if (e.key === 'Escape') {
-      if (showHistory) {
-        setShowHistory(false)
-      } else if (onClose) {
-        onClose()
-      }
-    }
-  }
-
-  const suggestedPrompts =
-    mode === 'drawer' || selectedSymbol ? buildStockStarters(selectedSymbol) : GENERAL_STARTERS
 
   const handleFeedback = async (messageId, rating) => {
     if (!messageId || messageId.startsWith('asst_')) return
@@ -399,116 +620,112 @@ export default function AskQuantEdgePanel({
     }
   }
 
-  const statusLabel =
+  const statusText =
     health?.status === 'configured'
-      ? `AI Ready (${health.model})`
+      ? `Online (${health.model})`
       : health?.status === 'unconfigured'
       ? 'API Key Not Set'
       : health?.status === 'unreachable'
-      ? 'Service Unavailable'
-      : 'Checking Service...'
+      ? 'Offline'
+      : 'Connecting...'
 
-  const statusDotColor =
+  const statusDotClass =
     health?.status === 'configured'
-      ? 'var(--color-up)'
-      : health?.status === 'unconfigured'
-      ? 'var(--color-hold)'
-      : 'var(--text-muted)'
+      ? 'aq-dot-ready'
+      : health?.status === 'unreachable'
+      ? 'aq-dot-offline'
+      : 'aq-dot-warn'
+
+  const starterPrompts = buildContextStarters(selectedSymbol)
 
   return (
     <section
-      className={`aq-container ${mode === 'drawer' ? 'aq-drawer-mode' : 'aq-page-mode'}`}
-      aria-label="Ask QuantEdge Assistant"
+      className="aq-window-surface"
+      aria-label="Ask QuantEdge AI Market Research Assistant"
       onKeyDown={handlePanelKeyDown}
     >
       <div className="sr-only" role="status" aria-live="polite">
         {srAnnouncement}
       </div>
+
+      {/* ── HEADER ── */}
       <header className="aq-header">
         <div className="aq-title-group">
-          <div className="aq-icon-badge" aria-hidden="true">
-            <Sparkles size={18} />
-          </div>
-          <div>
-            <h2 className="aq-title">Ask QuantEdge</h2>
-            <div className="aq-subtitle">AI market research assistant</div>
+          <AssistantLogo size={26} />
+          <div className="aq-title-meta">
+            <div className="aq-title-row">
+              <h2 className="aq-title">Ask QuantEdge</h2>
+              <span
+                className={`aq-header-dot ${statusDotClass}`}
+                title={health?.detail || statusText}
+                aria-label={statusText}
+              />
+            </div>
+            <div className="aq-subtitle">AI Market Research Assistant</div>
           </div>
         </div>
 
         <div className="aq-header-actions">
-          <span className="aq-status-pill" title={health?.detail || statusLabel}>
-            <span className="aq-status-dot" style={{ background: statusDotColor }} />
-            <span>{statusLabel}</span>
-          </span>
           <button
             type="button"
-            className="toolbar-btn aq-icon-btn"
+            className="aq-hdr-btn"
             onClick={() => setShowHistory((v) => !v)}
-            aria-label="Toggle conversation history"
+            aria-label="Conversation history"
+            aria-expanded={showHistory}
             title="Conversation history"
           >
             <History size={15} />
           </button>
           <button
             type="button"
-            className="toolbar-btn aq-icon-btn"
+            className="aq-hdr-btn"
             onClick={startNewChat}
             aria-label="New conversation"
-            title="New chat"
+            title="New conversation"
           >
             <MessageSquarePlus size={15} />
           </button>
-          {onClose && (
-            <button
-              type="button"
-              className="toolbar-btn aq-icon-btn"
-              onClick={onClose}
-              aria-label="Close Ask QuantEdge"
-              title="Close"
-            >
-              <X size={15} />
-            </button>
-          )}
+          <button
+            type="button"
+            className="aq-hdr-btn"
+            onClick={onMinimize}
+            aria-label="Minimize chat"
+            title="Minimize"
+          >
+            <Minus size={15} />
+          </button>
+          <button
+            type="button"
+            className="aq-hdr-btn"
+            onClick={onClose}
+            aria-label="Close chat"
+            title="Close (Esc)"
+          >
+            <X size={15} />
+          </button>
         </div>
       </header>
 
+      {/* ── LIVE CONTEXT STRIP ── */}
       <div className="aq-context-strip">
         {selectedSymbol ? (
           <span className="aq-context-chip">
-            Context: <strong>{selectedSymbol}</strong>
+            Watching <strong>{selectedSymbol}</strong>
             {chartRange ? ` · ${chartRange}` : ''}
-            {chartType ? ` · ${chartType}` : ''}
           </span>
         ) : (
-          <span className="aq-context-chip">General market mode</span>
+          <span className="aq-context-chip">General market research</span>
         )}
-        <span className="aq-phase-note">
-          Hybrid RAG + live QuantEdge tools active
-        </span>
+        <span className="aq-status-text">{statusText}</span>
       </div>
 
-      {messages.length > 0 && selectedSymbol && (
-        <div className="aq-context-suggestions" aria-label={`Quick prompts for ${selectedSymbol}`}>
-          {suggestedPrompts.slice(0, 2).map((q) => (
-            <button
-              key={q}
-              type="button"
-              className="aq-followup-btn"
-              onClick={() => sendMessage(q)}
-              disabled={streaming}
-            >
-              {q}
-            </button>
-          ))}
-        </div>
-      )}
-
+      {/* ── SAVED HISTORY PANEL ── */}
       {showHistory && (
         <div className="aq-history-drawer" role="region" aria-label="Conversation history">
           <div className="aq-history-header">
             <span>Recent Conversations</span>
             <button type="button" className="aq-link-btn" onClick={() => setShowHistory(false)}>
-              Close
+              Done
             </button>
           </div>
           {conversations.length === 0 ? (
@@ -525,17 +742,16 @@ export default function AskQuantEdgePanel({
                     <span className="aq-history-title">
                       {conv.title || 'Untitled conversation'}
                     </span>
-                    <span className="aq-history-meta">
-                      {conv.selected_symbol || 'General'}
-                    </span>
+                    <span className="aq-history-meta">{conv.selected_symbol || 'General'}</span>
                   </button>
                   <button
                     type="button"
                     className="aq-delete-btn"
                     onClick={(e) => handleDeleteConversation(conv.id, e)}
                     aria-label={`Delete ${conv.title || 'conversation'}`}
+                    title="Delete"
                   >
-                    <Trash2 size={14} />
+                    <Trash2 size={13} />
                   </button>
                 </li>
               ))}
@@ -544,14 +760,17 @@ export default function AskQuantEdgePanel({
         </div>
       )}
 
+      {/* ── SCROLLABLE MESSAGES AREA ── */}
       <div className="aq-messages" role="log" aria-live="polite">
         {messages.length === 0 ? (
           <div className="aq-welcome">
             <p className="aq-welcome-lead">
-              Ask about market concepts, technical indicators, or how quantitative trading works.
+              {selectedSymbol
+                ? `Ask for a plain-English takeaway, forecast check, or technical read on ${selectedSymbol}.`
+                : 'Ask about NIFTY 50 stocks, indicators, or how QuantEdge signals work.'}
             </p>
-            <div className="aq-starters">
-              {suggestedPrompts.map((q) => (
+            <div className="aq-starters" aria-label="Suggested starter prompts">
+              {starterPrompts.map((q) => (
                 <button
                   key={q}
                   type="button"
@@ -567,195 +786,94 @@ export default function AskQuantEdgePanel({
         ) : (
           messages.map((m) => (
             <article key={m.id} className={`aq-message aq-role-${m.role}`}>
-              <div className="aq-message-role">
-                {m.role === 'user' ? 'You' : 'Ask QuantEdge'}
-                {m.model_name && <span className="aq-model-tag">{m.model_name}</span>}
-              </div>
-              <div className="aq-message-body">
-                {!m.isStreaming &&
-                m.role === 'assistant' &&
-                Array.isArray(m.structured_content?.sections) &&
-                m.structured_content.sections.length >= 2 ? (
-                  <div className="aq-sections" aria-label="Structured analysis sections">
-                    {m.structured_content.sections.map((sec, secIdx) => (
-                      <div key={secIdx} className="aq-section-card">
-                        <h4 className="aq-section-heading">{sec.heading}</h4>
-                        <div className="aq-section-body">{renderFormattedText(sec.content)}</div>
-                      </div>
-                    ))}
-                  </div>
-                ) : m.content ? (
-                  renderFormattedText(m.content)
-                ) : (
-                  <span className="aq-typing">
-                    {m.structured_content?.tool_traces?.length > 0
-                      ? 'Synthesizing live QuantEdge data...'
-                      : 'Thinking...'}
-                  </span>
-                )}
-              </div>
-              {m.role === 'assistant' &&
-                Array.isArray(m.structured_content?.key_facts) &&
-                m.structured_content.key_facts.length > 0 && (
-                  <div className="aq-facts-grid" aria-label="Verified backend facts">
-                    {m.structured_content.key_facts.map((fact, fIdx) => (
-                      <div key={fIdx} className={`aq-fact-card ${fact.is_stale ? 'stale' : ''}`}>
-                        <div className="aq-fact-label">
-                          <span>{fact.label}</span>
-                          {fact.is_stale && (
-                            <span className="aq-stale-tag">
-                              <AlertTriangle size={10} /> STALE
+              {m.role === 'user' ? (
+                <div className="aq-user-bubble">{m.content}</div>
+              ) : (
+                <div className="aq-assistant-card">
+                  <AssistantMessageView message={m} />
+
+                  {/* Clickable RAG citations */}
+                  {!m.isStreaming && Array.isArray(m.sources) && m.sources.length > 0 && (
+                    <div className="aq-sources-row" aria-label="Knowledge sources">
+                      <span className="aq-sources-label">
+                        <BookOpen size={11} />
+                        <span>Sources:</span>
+                      </span>
+                      {m.sources.map((src, sIdx) =>
+                        src.url ? (
+                          <a
+                            key={`${src.document_id}_${sIdx}`}
+                            href={src.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="aq-source-chip"
+                          >
+                            <span>
+                              {src.title}
+                              {src.section_heading ? ` · ${src.section_heading}` : ''}
                             </span>
-                          )}
-                        </div>
-                        <div className="aq-fact-value">{fact.value}</div>
-                        {fact.timestamp && (
-                          <div className="aq-fact-ts">{fact.timestamp}</div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              {m.role === 'assistant' &&
-                Array.isArray(m.structured_content?.comparison_rows) &&
-                m.structured_content.comparison_rows.length >= 2 && (
-                  <div className="aq-compare-wrap" aria-label="Stock comparison summary">
-                    <table className="aq-compare-table">
-                      <thead>
-                        <tr>
-                          <th>Stock</th>
-                          <th>Price</th>
-                          <th>Return</th>
-                          <th>Signal</th>
-                          <th>RSI</th>
-                          <th>P/E</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {m.structured_content.comparison_rows.map((row) => (
-                          <tr key={row.symbol}>
-                            <td>
-                              <strong>{row.symbol}</strong>
-                              {row.is_stale && <span className="aq-stale-mini">stale</span>}
-                            </td>
-                            <td>{row.current_price != null ? `₹${row.current_price.toFixed(2)}` : '—'}</td>
-                            <td>
-                              {row.period_return_pct != null
-                                ? `${row.period_return_pct >= 0 ? '+' : ''}${row.period_return_pct.toFixed(2)}%`
-                                : '—'}
-                            </td>
-                            <td>{row.decision || '—'}</td>
-                            <td>{row.rsi_14 != null ? row.rsi_14.toFixed(1) : '—'}</td>
-                            <td>{row.pe_ratio != null ? row.pe_ratio.toFixed(1) : '—'}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              {m.role === 'assistant' &&
-                Array.isArray(m.structured_content?.analysis_steps) &&
-                m.structured_content.analysis_steps.length > 0 && (
-                  <div className="aq-tools-row" aria-label="Analysis steps performed">
-                    <span className="aq-sources-label">
-                      <Database size={12} />
-                      <span>Steps:</span>
-                    </span>
-                    {m.structured_content.analysis_steps.map((stepText, sIdx) => (
-                      <span key={sIdx} className="aq-source-chip">
-                        {stepText}
-                      </span>
-                    ))}
-                  </div>
-                )}
-              {m.role === 'assistant' &&
-                Array.isArray(m.structured_content?.follow_up_prompts) &&
-                m.structured_content.follow_up_prompts.length > 0 &&
-                !m.isStreaming &&
-                messages[messages.length - 1]?.id === m.id && (
-                  <div className="aq-followups" aria-label="Suggested follow-ups">
-                    {m.structured_content.follow_up_prompts.map((fp) => (
-                      <button
-                        key={fp}
-                        type="button"
-                        className="aq-followup-btn"
-                        onClick={() => sendMessage(fp)}
-                        disabled={streaming}
-                      >
-                        {fp}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              {m.role === 'assistant' &&
-                Array.isArray(m.structured_content?.warnings) &&
-                m.structured_content.warnings.length > 0 && (
-                  <div className="aq-warnings-box">
-                    {m.structured_content.warnings.map((w, wIdx) => (
-                      <div key={wIdx} className="aq-warning-line">
-                        <AlertTriangle size={12} />
-                        <span>{w}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              {m.role === 'assistant' && Array.isArray(m.sources) && m.sources.length > 0 && (
-                <div className="aq-sources-row" aria-label="Knowledge sources">
-                  <span className="aq-sources-label">
-                    <BookOpen size={12} />
-                    <span>Sources:</span>
-                  </span>
-                  {m.sources.map((src, sIdx) =>
-                    src.url ? (
-                      <a
-                        key={`${src.document_id}_${sIdx}`}
-                        href={src.url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="aq-source-chip"
-                      >
-                        <span>
-                          {src.title}
-                          {src.section_heading ? ` · ${src.section_heading}` : ''}
-                        </span>
-                        <ExternalLink size={11} />
-                      </a>
-                    ) : (
-                      <span key={`${src.document_id}_${sIdx}`} className="aq-source-chip">
-                        {src.title}
-                        {src.section_heading ? ` · ${src.section_heading}` : ''}
-                      </span>
-                    )
+                            <ExternalLink size={10} />
+                          </a>
+                        ) : (
+                          <span key={`${src.document_id}_${sIdx}`} className="aq-source-chip">
+                            {src.title}
+                            {src.section_heading ? ` · ${src.section_heading}` : ''}
+                          </span>
+                        )
+                      )}
+                    </div>
                   )}
-                </div>
-              )}
-              {m.role === 'assistant' && !m.isStreaming && m.content && (
-                <div className="aq-message-actions">
-                  <button
-                    type="button"
-                    className="aq-action-btn"
-                    onClick={() => handleCopy(m.id, m.content)}
-                    aria-label="Copy response"
-                  >
-                    {copiedId === m.id ? <Check size={13} /> : <Copy size={13} />}
-                    <span>{copiedId === m.id ? 'Copied' : 'Copy'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className={`aq-action-btn ${feedbackMap[m.id] === 'helpful' ? 'active' : ''}`}
-                    onClick={() => handleFeedback(m.id, 'helpful')}
-                    aria-label="Mark response helpful"
-                  >
-                    <ThumbsUp size={13} />
-                  </button>
-                  <button
-                    type="button"
-                    className={`aq-action-btn ${feedbackMap[m.id] === 'not_helpful' ? 'active' : ''}`}
-                    onClick={() => handleFeedback(m.id, 'not_helpful')}
-                    aria-label="Mark response not helpful"
-                  >
-                    <ThumbsDown size={13} />
-                  </button>
+
+                  {/* Follow-up suggestions on latest reply */}
+                  {!m.isStreaming &&
+                    Array.isArray(m.structured_content?.follow_up_prompts) &&
+                    m.structured_content.follow_up_prompts.length > 0 &&
+                    messages[messages.length - 1]?.id === m.id && (
+                      <div className="aq-followups" aria-label="Follow-up suggestions">
+                        {m.structured_content.follow_up_prompts.map((fp) => (
+                          <button
+                            key={fp}
+                            type="button"
+                            className="aq-followup-btn"
+                            onClick={() => sendMessage(fp)}
+                            disabled={streaming}
+                          >
+                            {fp}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                  {/* Copy + Helpful/Not Helpful */}
+                  {!m.isStreaming && m.content && (
+                    <div className="aq-message-actions">
+                      <button
+                        type="button"
+                        className="aq-action-btn"
+                        onClick={() => handleCopy(m.id, m.content)}
+                        aria-label="Copy response"
+                      >
+                        {copiedId === m.id ? <Check size={12} /> : <Copy size={12} />}
+                        <span>{copiedId === m.id ? 'Copied' : 'Copy'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`aq-action-btn ${feedbackMap[m.id] === 'helpful' ? 'active' : ''}`}
+                        onClick={() => handleFeedback(m.id, 'helpful')}
+                        aria-label="Mark response helpful"
+                      >
+                        <ThumbsUp size={12} />
+                      </button>
+                      <button
+                        type="button"
+                        className={`aq-action-btn ${feedbackMap[m.id] === 'not_helpful' ? 'active' : ''}`}
+                        onClick={() => handleFeedback(m.id, 'not_helpful')}
+                        aria-label="Mark response not helpful"
+                      >
+                        <ThumbsDown size={12} />
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </article>
@@ -764,9 +882,10 @@ export default function AskQuantEdgePanel({
         <div ref={endRef} />
       </div>
 
+      {/* ── ERROR BANNER WITH RETRY ── */}
       {error && (
         <div className="aq-error-banner" role="alert">
-          <AlertCircle size={16} />
+          <AlertCircle size={15} />
           <span>{error}</span>
           {lastFailedPrompt && (
             <button
@@ -781,6 +900,7 @@ export default function AskQuantEdgePanel({
         </div>
       )}
 
+      {/* ── FIXED AUTO-GROWING COMPOSER ── */}
       <form
         className="aq-input-bar"
         onSubmit={(e) => {
@@ -789,13 +909,14 @@ export default function AskQuantEdgePanel({
         }}
       >
         <textarea
+          ref={composerInputRef}
           className="aq-textarea"
-          rows={2}
-          placeholder="Ask a stock-market or indicator question..."
+          rows={1}
+          placeholder="Ask about stocks, market trends or technical indicators..."
           value={input}
-          onChange={(e) => setInput(e.target.value)}
+          onChange={handleInputChange}
           onKeyDown={handleKeyDown}
-          aria-label="Message Ask QuantEdge"
+          aria-label="Ask QuantEdge message input"
           disabled={streaming}
         />
         {streaming ? (
@@ -804,8 +925,9 @@ export default function AskQuantEdgePanel({
             className="aq-send-btn aq-stop-btn"
             onClick={stopStreaming}
             aria-label="Stop response"
+            title="Stop generation"
           >
-            <Square size={15} />
+            <Square size={14} />
           </button>
         ) : (
           <button
@@ -813,8 +935,9 @@ export default function AskQuantEdgePanel({
             className="aq-send-btn"
             disabled={!input.trim()}
             aria-label="Send message"
+            title="Send (Enter)"
           >
-            <Send size={15} />
+            <Send size={14} />
           </button>
         )}
       </form>

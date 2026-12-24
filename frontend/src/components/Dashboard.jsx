@@ -1,7 +1,6 @@
 import { useState, useEffect, useRef } from 'react'
 import { createChart } from 'lightweight-charts'
-import { Sparkles } from 'lucide-react'
-import AskQuantEdgePanel from './AskQuantEdgePanel'
+import FloatingAssistant from './FloatingAssistant'
 
 const API = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 // Convert HTTP API URL to WebSocket URL
@@ -267,8 +266,6 @@ export default function Dashboard() {
   const [timeframe, setTimeframe] = useState('1Y')
   
   const [sidebarOpen, setSidebarOpen] = useState(false)
-  const [activeView, setActiveView] = useState('dashboard') // 'dashboard' | 'assistant'
-  const [assistantDrawerOpen, setAssistantDrawerOpen] = useState(false)
 
   useEffect(() => {
     fetch(`${API}/api/stocks`).then(r => r.json()).then(d => setStocks(d.stocks || []))
@@ -498,6 +495,7 @@ export default function Dashboard() {
   const divYield = formatVal(fundamentals?.dividend_yield)
 
   return (
+    <>
     <div className="app-layout">
       {/* ── MOBILE HEADER ── */}
       <div className="mobile-header">
@@ -522,35 +520,20 @@ export default function Dashboard() {
       )}
 
       {/* ── LEFT SIDEBAR ── */}
-      <aside className={`sidebar ${sidebarOpen ? 'open' : ''}`} aria-label="Stocks and assistant navigation">
+      <aside className={`sidebar ${sidebarOpen ? 'open' : ''}`} aria-label="Stocks navigation">
         <div className="sidebar-header">
           <h1>Quant<span style={{ color: 'var(--color-up)' }}>Edge</span></h1>
           <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: 4, letterSpacing: 1 }}>QUANTITATIVE RESEARCH</div>
-        </div>
-        <div className="sidebar-nav">
-          <button
-            type="button"
-            className={`sidebar-nav-btn ${activeView === 'assistant' ? 'active' : ''}`}
-            aria-pressed={activeView === 'assistant'}
-            onClick={() => {
-              setActiveView((v) => (v === 'assistant' ? 'dashboard' : 'assistant'))
-              setSidebarOpen(false)
-            }}
-          >
-            <Sparkles size={16} />
-            <span>Ask QuantEdge</span>
-          </button>
         </div>
         <div className="stock-list" role="navigation" aria-label="NIFTY 50 Stocks">
           {stocks.map(sym => (
             <button
               key={sym}
               type="button"
-              className={`stock-item ${sym === selected && activeView === 'dashboard' ? 'active' : ''}`}
-              aria-pressed={sym === selected && activeView === 'dashboard'}
+              className={`stock-item ${sym === selected ? 'active' : ''}`}
+              aria-pressed={sym === selected}
               onClick={() => {
                 setSelected(sym)
-                setActiveView('dashboard')
                 setSidebarOpen(false)
               }}
             >
@@ -561,32 +544,10 @@ export default function Dashboard() {
       </aside>
 
       {/* ── MAIN CONTENT ── */}
-      {activeView === 'assistant' ? (
-        <main className="main-content aq-page-wrapper">
-          <AskQuantEdgePanel
-            selectedSymbol={selected}
-            chartRange={timeframe}
-            chartType={chartType}
-            mode="page"
-            onClose={() => setActiveView('dashboard')}
-          />
-        </main>
-      ) : (
       <main className="main-content">
         <header className="hud-header">
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
-              <div className="ticker-title">{selected}</div>
-              <button
-                type="button"
-                className={`aq-launch-btn ${assistantDrawerOpen ? 'active' : ''}`}
-                aria-expanded={assistantDrawerOpen}
-                onClick={() => setAssistantDrawerOpen((v) => !v)}
-              >
-                <Sparkles size={15} />
-                <span>Ask QuantEdge</span>
-              </button>
-            </div>
+            <div className="ticker-title">{selected}</div>
             <div style={{ color: 'var(--text-secondary)', letterSpacing: 1 }}>{fundamentals?.sector || 'Nifty 50'} · {fundamentals?.industry || 'Indian Market'}</div>
           </div>
           {displayPrice > 0 && (
@@ -748,19 +709,6 @@ export default function Dashboard() {
           </div>
         </div>
       </main>
-      )}
-
-      {activeView === 'dashboard' && assistantDrawerOpen && (
-        <aside className="aq-slide-drawer" aria-label="Contextual Ask QuantEdge drawer">
-          <AskQuantEdgePanel
-            selectedSymbol={selected}
-            chartRange={timeframe}
-            chartType={chartType}
-            mode="drawer"
-            onClose={() => setAssistantDrawerOpen(false)}
-          />
-        </aside>
-      )}
 
       {loading && history.length > 0 && (
         <div style={{ position: 'fixed', top: 20, right: 20, background: 'var(--color-up)', color: '#000', padding: '4px 12px', borderRadius: 20, fontSize: 12, fontWeight: 600, zIndex: 100 }}>
@@ -768,5 +716,12 @@ export default function Dashboard() {
         </div>
       )}
     </div>
+
+    <FloatingAssistant
+      selectedSymbol={selected}
+      chartRange={timeframe}
+      chartType={chartType}
+    />
+    </>
   )
 }
