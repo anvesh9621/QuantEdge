@@ -1,7 +1,10 @@
 """FastAPI routes for Ask QuantEdge (Phase 1 — Foundation)."""
 
+from collections import deque
+import os
 import re
-from typing import List
+import time
+from typing import Deque, Dict, List
 from fastapi import APIRouter, Depends, Header, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
@@ -28,6 +31,7 @@ from app.assistant.services.conversation_service import (
     list_conversations,
     stream_chat_reply,
 )
+from app.assistant.services.policy_validator import redact_secrets
 from app.assistant.tools.registry import ToolRegistry, get_default_tool_registry
 from app.database.db import get_db
 from app.database.models import AssistantDocument
@@ -48,6 +52,28 @@ from app.schemas.assistant import (
 
 router = APIRouter()
 _SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+_SESSION_RATE_BUCKETS: Dict[str, Deque[float]] = {}
+_RATE_WINDOW_SECONDS = 60.0
+
+
+def enforce_chat_rate_limit(session_id: str) -> None:
+    limit_raw = os.getenv("ASSISTANT_RATE_LIMIT_PER_MIN", "30").strip()
+    try:
+        limit = int(limit_raw)
+    except ValueError:
+        limit = 30
+    if limit <= 0:
+        return
+    now = time.monotonic()
+    bucket = _SESSION_RATE_BUCKETS.setdefault(session_id, deque())
+    while bucket and (now - bucket[0]) > _RATE_WINDOW_SECONDS:
+        bucket.popleft()
+    if len(bucket) >= limit:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Rate limit exceeded ({limit} requests/min per session). Please wait a moment and retry.",
+        )
+    bucket.append(now)
 
 
 def require_session_id(
@@ -96,6 +122,7 @@ def assistant_chat(
     emb: EmbeddingProvider = Depends(get_embedding_provider),
     tool_registry: ToolRegistry = Depends(get_default_tool_registry),
 ):
+    enforce_chat_rate_limit(session_id)
     if request.stream:
         try:
             prepared = _prepare_turn(db, request, session_id)
@@ -130,9 +157,9 @@ def assistant_chat(
     except ConversationNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except LLMConfigurationError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise HTTPException(status_code=503, detail=redact_secrets(str(exc))) from exc
     except LLMProviderError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(status_code=502, detail=redact_secrets(str(exc))) from exc
 
     sources = [SourceCitation.model_validate(s) for s in (assistant_msg.sources or [])]
     sc = assistant_msg.structured_content or {}

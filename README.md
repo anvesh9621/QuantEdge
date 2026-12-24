@@ -260,6 +260,8 @@ The project is deployed across three cloud services for optimal performance:
 
 Interactive API docs are auto-generated at [`/docs`](https://quantedge-8mse.onrender.com/docs).
 
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for **Ask QuantEdge** LLM/RAG environment variables, Alembic migrations, knowledge-base administration, and Neon/Render/Vercel smoke checks.
+
 ---
 
 ## 📁 Project Structure

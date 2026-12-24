@@ -1,6 +1,7 @@
 """Post-generation Pydantic output validation and financial safety policy guardrails."""
 
 import json
+import os
 import re
 from typing import Any, List, Set
 
@@ -14,6 +15,23 @@ _INJECTION_ECHO_RE = re.compile(
     r"</?(?:retrieved_reference_material|system|instructions|developer)\b[^>]*>",
     re.IGNORECASE,
 )
+_GENERIC_SECRET_PATTERNS: List[re.Pattern[str]] = [
+    re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
+    re.compile(r"\bsk-[0-9A-Za-z_-]{16,}\b"),
+    re.compile(r"postgres(?:ql)?://[^\s\"'<>]+", re.IGNORECASE),
+]
+
+
+def redact_secrets(text: str) -> str:
+    """Scrub configured API keys, admin keys, DB URLs, and common token patterns from output/logs."""
+    out = text or ""
+    for env_name in ("GEMINI_API_KEY", "LLM_API_KEY", "OPENAI_API_KEY", "ASSISTANT_ADMIN_KEY", "DATABASE_URL"):
+        secret = (os.getenv(env_name) or "").strip()
+        if len(secret) >= 8 and secret in out:
+            out = out.replace(secret, f"[REDACTED_{env_name}]")
+    for pat in _GENERIC_SECRET_PATTERNS:
+        out = pat.sub("[REDACTED_SECRET]", out)
+    return out
 
 # Phrases that assert guaranteed profits, targets, or risk-free outcomes
 _GUARANTEE_PATTERNS: List[re.Pattern[str]] = [
@@ -122,7 +140,7 @@ def _is_number_grounded(val: float, pool: Set[float]) -> bool:
 
 def parse_structured_answer(raw_text: str) -> StructuredLLMOutput:
     """Validate optional JSON response or extract structured Markdown sections via Pydantic."""
-    cleaned = _SCRIPT_TAG_RE.sub("", _INJECTION_ECHO_RE.sub("", raw_text or "")).strip()
+    cleaned = redact_secrets(_SCRIPT_TAG_RE.sub("", _INJECTION_ECHO_RE.sub("", raw_text or ""))).strip()
     if not cleaned:
         return StructuredLLMOutput(answer="", sections=[])
 

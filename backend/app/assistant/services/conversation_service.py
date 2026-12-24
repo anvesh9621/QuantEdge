@@ -32,7 +32,7 @@ from app.assistant.services.evidence_builder import (
     build_orchestrated_system_prompt,
     format_readable_step,
 )
-from app.assistant.services.policy_validator import validate_financial_policy
+from app.assistant.services.policy_validator import redact_secrets, validate_financial_policy
 from app.assistant.tools import market_tools
 from app.assistant.tools.registry import ToolRegistry, get_default_tool_registry
 from app.database.models import (
@@ -703,6 +703,40 @@ def _run_tool_loop(
     )
 
 
+def _log_turn_metrics(
+    *,
+    request_id: str,
+    session_id: str,
+    intent: str,
+    tools: List[str],
+    rag_skipped: bool,
+    policy_passed: bool,
+    rag_ms: float,
+    tools_ms: float,
+    llm_ms: float,
+    total_ms: float,
+    prompt_tokens: Optional[int],
+    completion_tokens: Optional[int],
+) -> None:
+    sess_prefix = session_id[:6] if session_id else "anon"
+    logger.info(
+        "assistant_turn request_id=%s session=%s.. intent=%s rag_skipped=%s policy_passed=%s "
+        "rag_ms=%.2f tools_ms=%.2f llm_ms=%.2f total_ms=%.2f prompt_tokens=%s completion_tokens=%s tools=%s",
+        request_id,
+        sess_prefix,
+        intent,
+        rag_skipped,
+        policy_passed,
+        rag_ms,
+        tools_ms,
+        llm_ms,
+        total_ms,
+        prompt_tokens,
+        completion_tokens,
+        tools,
+    )
+
+
 def generate_chat_reply(
     db: Session,
     *,
@@ -838,6 +872,20 @@ def generate_chat_reply(
     conv.updated_at = datetime.utcnow()
     db.commit()
     db.refresh(assistant_msg)
+    _log_turn_metrics(
+        request_id=request_id,
+        session_id=session_id,
+        intent=plan.intent,
+        tools=[t["tool_name"] for t in traces],
+        rag_skipped=not plan.needs_rag,
+        policy_passed=policy_res.passed,
+        rag_ms=rag_ms,
+        tools_ms=tools_ms,
+        llm_ms=llm_ms,
+        total_ms=total_ms,
+        prompt_tokens=p_toks,
+        completion_tokens=c_toks,
+    )
     return conv, assistant_msg
 
 
@@ -1013,15 +1061,17 @@ def stream_chat_reply(
                             completion_tokens = (completion_tokens or 0) + chunk.completion_tokens
 
     except LLMConfigurationError as exc:
-        yield _format_sse("error", {"code": "unconfigured", "message": str(exc), "retryable": False})
+        yield _format_sse("error", {"code": "unconfigured", "message": redact_secrets(str(exc)), "retryable": False})
         return
     except LLMProviderError as exc:
-        logger.warning("Assistant stream provider failure: %s", exc)
-        yield _format_sse("error", {"code": "provider_error", "message": str(exc), "retryable": True})
+        safe_msg = redact_secrets(str(exc))
+        logger.warning("Assistant stream provider failure: %s", safe_msg)
+        yield _format_sse("error", {"code": "provider_error", "message": safe_msg, "retryable": True})
         return
     except Exception as exc:
-        logger.exception("Unexpected error during assistant stream")
-        yield _format_sse("error", {"code": "internal_error", "message": str(exc), "retryable": True})
+        safe_msg = redact_secrets(str(exc))
+        logger.exception("Unexpected error during assistant stream: %s", safe_msg)
+        yield _format_sse("error", {"code": "internal_error", "message": safe_msg, "retryable": True})
         return
 
     full_text = "".join(parts).strip()
@@ -1106,6 +1156,20 @@ def stream_chat_reply(
     conv.updated_at = datetime.utcnow()
     db.commit()
     db.refresh(assistant_msg)
+    _log_turn_metrics(
+        request_id=request_id,
+        session_id=session_id,
+        intent=plan.intent,
+        tools=[t["tool_name"] for t in traces],
+        rag_skipped=not plan.needs_rag,
+        policy_passed=policy_res.passed,
+        rag_ms=rag_ms,
+        tools_ms=round(tools_ms, 2),
+        llm_ms=llm_ms,
+        total_ms=total_ms,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+    )
 
     yield _format_sse("sources", {"items": citations})
     yield _format_sse(
