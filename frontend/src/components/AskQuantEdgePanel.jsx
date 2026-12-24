@@ -41,7 +41,7 @@ function getOrCreateSessionId() {
 const GENERAL_STARTERS = [
   'Explain how NIFTY 50 works.',
   'What is RSI and how do traders interpret it?',
-  'Explain the difference between NSE and BSE.',
+  'Explain fundamental vs technical analysis.',
   'How does QuantEdge generate BUY, SELL, or HOLD signals?',
 ]
 
@@ -97,6 +97,7 @@ export default function AskQuantEdgePanel({
   const [showHistory, setShowHistory] = useState(false)
   const [copiedId, setCopiedId] = useState(null)
   const [feedbackMap, setFeedbackMap] = useState({})
+  const [srAnnouncement, setSrAnnouncement] = useState('')
 
   const abortRef = useRef(null)
   const endRef = useRef(null)
@@ -364,11 +365,25 @@ export default function AskQuantEdgePanel({
     try {
       await navigator.clipboard.writeText(text)
       setCopiedId(id)
+      setSrAnnouncement('Response copied to clipboard.')
       setTimeout(() => setCopiedId(null), 1500)
     } catch {
-      // clipboard blocked
+      setSrAnnouncement('Unable to copy response.')
     }
   }
+
+  const handlePanelKeyDown = (e) => {
+    if (e.key === 'Escape') {
+      if (showHistory) {
+        setShowHistory(false)
+      } else if (onClose) {
+        onClose()
+      }
+    }
+  }
+
+  const suggestedPrompts =
+    mode === 'drawer' || selectedSymbol ? buildStockStarters(selectedSymbol) : GENERAL_STARTERS
 
   const handleFeedback = async (messageId, rating) => {
     if (!messageId || messageId.startsWith('asst_')) return
@@ -404,7 +419,11 @@ export default function AskQuantEdgePanel({
     <section
       className={`aq-container ${mode === 'drawer' ? 'aq-drawer-mode' : 'aq-page-mode'}`}
       aria-label="Ask QuantEdge Assistant"
+      onKeyDown={handlePanelKeyDown}
     >
+      <div className="sr-only" role="status" aria-live="polite">
+        {srAnnouncement}
+      </div>
       <header className="aq-header">
         <div className="aq-title-group">
           <div className="aq-icon-badge" aria-hidden="true">
@@ -468,6 +487,22 @@ export default function AskQuantEdgePanel({
         </span>
       </div>
 
+      {messages.length > 0 && selectedSymbol && (
+        <div className="aq-context-suggestions" aria-label={`Quick prompts for ${selectedSymbol}`}>
+          {suggestedPrompts.slice(0, 2).map((q) => (
+            <button
+              key={q}
+              type="button"
+              className="aq-followup-btn"
+              onClick={() => sendMessage(q)}
+              disabled={streaming}
+            >
+              {q}
+            </button>
+          ))}
+        </div>
+      )}
+
       {showHistory && (
         <div className="aq-history-drawer" role="region" aria-label="Conversation history">
           <div className="aq-history-header">
@@ -516,7 +551,7 @@ export default function AskQuantEdgePanel({
               Ask about market concepts, technical indicators, or how quantitative trading works.
             </p>
             <div className="aq-starters">
-              {buildStockStarters(selectedSymbol).map((q) => (
+              {suggestedPrompts.map((q) => (
                 <button
                   key={q}
                   type="button"
@@ -737,6 +772,7 @@ export default function AskQuantEdgePanel({
             <button
               type="button"
               className="aq-retry-btn"
+              aria-label="Retry failed prompt"
               onClick={() => sendMessage(lastFailedPrompt)}
             >
               Retry

@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 from time import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 from sqlalchemy.orm import Session
@@ -531,18 +531,82 @@ def compare_stocks_tool(db: Session, inp: CompareStocksInput) -> StockComparison
     any_stale = False
     warnings: List[str] = []
 
-    for raw_sym in inp.symbols:
-        sym = validate_supported_symbol(db, raw_sym)
+    validated_symbols = [validate_supported_symbol(db, raw_sym) for raw_sym in inp.symbols]
+
+    # Align historical comparison date window across all compared symbols when using daily bars
+    aligned_start: Optional[datetime] = None
+    aligned_end: Optional[datetime] = None
+    aligned_start_str: Optional[str] = None
+    aligned_end_str: Optional[str] = None
+    per_sym_sliced: Dict[str, Any] = {}
+
+    if inp.range != "LIVE":
+        lookback_days = {"1M": 30, "6M": 180, "1Y": 365, "5Y": 1825}.get(inp.range)
+        raw_starts: List[datetime] = []
+        raw_ends: List[datetime] = []
+        for sym in validated_symbols:
+            df_sym = _load_stock_df_from_db(db, sym)
+            if df_sym.empty:
+                per_sym_sliced[sym] = df_sym
+                continue
+            max_dt = df_sym["date"].max()
+            if lookback_days is not None:
+                cutoff = max_dt - timedelta(days=lookback_days)
+                sliced = df_sym[df_sym["date"] >= cutoff]
+            else:
+                sliced = df_sym
+            if len(sliced) >= 2:
+                raw_starts.append(sliced.iloc[0]["date"])
+                raw_ends.append(sliced.iloc[-1]["date"])
+            per_sym_sliced[sym] = sliced
+
+        if raw_starts and raw_ends:
+            common_start = max(raw_starts)
+            common_end = min(raw_ends)
+            if common_start < common_end:
+                aligned_start = common_start
+                aligned_end = common_end
+                aligned_start_str = common_start.strftime("%Y-%m-%d")
+                aligned_end_str = common_end.strftime("%Y-%m-%d")
+                if len(set(d.strftime("%Y-%m-%d") for d in raw_starts)) > 1 or len(
+                    set(d.strftime("%Y-%m-%d") for d in raw_ends)
+                ) > 1:
+                    warnings.append(
+                        f"Returns aligned to common overlapping trading window {aligned_start_str} to {aligned_end_str}."
+                    )
+
+    for sym in validated_symbols:
         snap = get_stock_snapshot_tool(db, SymbolInput(symbol=sym))
         chart = get_stock_chart_summary_tool(db, ChartSummaryInput(symbol=sym, range=inp.range))
         ind = get_technical_indicators_tool(db, SymbolInput(symbol=sym))
         pred = get_prediction_tool(db, SymbolInput(symbol=sym))
         stats = get_key_statistics_tool(db, SymbolInput(symbol=sym))
 
+        aligned_ret = chart.period_return_pct
+        if inp.range != "LIVE" and aligned_start is not None and aligned_end is not None:
+            sym_df = per_sym_sliced.get(sym)
+            if sym_df is not None and not sym_df.empty:
+                overlap = sym_df[(sym_df["date"] >= aligned_start) & (sym_df["date"] <= aligned_end)]
+                if len(overlap) >= 2:
+                    s_p = float(overlap.iloc[0]["close"])
+                    e_p = float(overlap.iloc[-1]["close"])
+                    aligned_ret = round(((e_p - s_p) / s_p) * 100.0, 2) if s_p else None
+                else:
+                    aligned_ret = None
+            else:
+                aligned_ret = None
+            if aligned_start_str is None:
+                aligned_start_str = chart.start_date
+            if aligned_end_str is None:
+                aligned_end_str = chart.end_date
+        elif inp.range == "LIVE":
+            aligned_start_str = aligned_start_str or chart.start_date
+            aligned_end_str = aligned_end_str or chart.end_date
+
         missing: List[str] = []
         if snap.current_price is None:
             missing.append("current_price")
-        if chart.period_return_pct is None:
+        if aligned_ret is None:
             missing.append("period_return_pct")
         if not pred.available:
             missing.append("prediction")
@@ -560,7 +624,7 @@ def compare_stocks_tool(db: Session, inp: CompareStocksInput) -> StockComparison
             ComparedStockEntry(
                 symbol=sym,
                 current_price=snap.current_price,
-                period_return_pct=chart.period_return_pct,
+                period_return_pct=aligned_ret,
                 decision=pred.decision if pred.available else None,
                 predicted_price=pred.predicted_price if pred.available else None,
                 predicted_return_pct=pred.predicted_return_pct if pred.available else None,
@@ -581,6 +645,9 @@ def compare_stocks_tool(db: Session, inp: CompareStocksInput) -> StockComparison
 
     return StockComparisonOutput(
         range=inp.range,
+        currency="INR",
+        aligned_start_date=aligned_start_str,
+        aligned_end_date=aligned_end_str,
         stocks=entries,
         comparable_fields=[
             "current_price",

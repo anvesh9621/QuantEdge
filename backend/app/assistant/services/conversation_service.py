@@ -169,6 +169,8 @@ def _prepare_turn(
         conv = get_owned_conversation(db, request.conversation_id, session_id)
         if request.context.selected_symbol:
             conv.selected_symbol = request.context.selected_symbol
+        elif request.context.page != "stock_detail":
+            conv.selected_symbol = None
     else:
         conv = AssistantConversation(
             session_id=session_id,

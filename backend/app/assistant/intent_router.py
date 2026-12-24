@@ -140,24 +140,25 @@ def build_query_plan(
     symbols = list(mentioned)
     used_followup = False
 
-    if has_plural_ref and len(memory.active_symbols) >= 2:
+    if has_plural_ref and not ui_changed and len(memory.active_symbols) >= 2:
         for s in memory.active_symbols:
             if s not in symbols:
                 symbols.append(s)
         used_followup = True
     elif has_single_ref or is_short_followup:
-        # Resolve "it"/"its"/"this stock": UI selection overrides stale memory when user switched stocks
-        if ui_changed and ui_sym and not ("compare" in low and len(mentioned) >= 1):
+        # Resolve "it"/"its"/"this stock": explicit sidebar switch always overrides stale stock memory
+        if ui_changed and ui_sym:
             anchor = ui_sym
-        elif memory.active_symbols:
+        elif memory.active_symbols and not ui_changed:
             anchor = memory.active_symbols[0]
         else:
             anchor = ui_sym
 
-        # Timeframe-only follow-up after a multi-stock comparison keeps all active comparison symbols
+        # Timeframe-only follow-up after a multi-stock comparison keeps active comparison symbols unless UI switched
         if (
             not mentioned
             and explicit_tf is not None
+            and not ui_changed
             and len(memory.active_symbols) >= 2
             and not has_single_ref
         ):
@@ -166,7 +167,7 @@ def build_query_plan(
         elif anchor and anchor not in symbols:
             symbols.insert(0, anchor)
             used_followup = True
-        elif not symbols and len(memory.active_symbols) >= 2 and explicit_tf is not None:
+        elif not symbols and not ui_changed and len(memory.active_symbols) >= 2 and explicit_tf is not None:
             symbols = list(memory.active_symbols)
             used_followup = True
 

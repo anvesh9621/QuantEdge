@@ -197,6 +197,18 @@ class ComparedStockEntry(BaseModel):
 class StockComparisonOutput(BaseModel):
     range: str
     currency: str = "INR"
+    aligned_start_date: Optional[str] = None
+    aligned_end_date: Optional[str] = None
+    units: Dict[str, str] = Field(
+        default_factory=lambda: {
+            "price": "INR",
+            "period_return": "percent",
+            "market_cap": "INR",
+            "confidence_score": "ratio_0_to_1",
+            "volatility_20_pct": "percent",
+            "dividend_yield_pct": "percent",
+        }
+    )
     stocks: List[ComparedStockEntry]
     comparable_fields: List[str]
     confidence_definition: str

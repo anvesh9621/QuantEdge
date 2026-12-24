@@ -501,15 +501,28 @@ export default function Dashboard() {
     <div className="app-layout">
       {/* ── MOBILE HEADER ── */}
       <div className="mobile-header">
-        <button className="menu-btn" onClick={() => setSidebarOpen(true)}>☰</button>
+        <button
+          type="button"
+          className="menu-btn"
+          onClick={() => setSidebarOpen(true)}
+          aria-label="Open stock navigation menu"
+        >
+          ☰
+        </button>
         <h1>Quant<span style={{ color: 'var(--color-up)' }}>Edge</span></h1>
       </div>
 
       {/* ── MOBILE OVERLAY ── */}
-      {sidebarOpen && <div className="sidebar-overlay" onClick={() => setSidebarOpen(false)} />}
+      {sidebarOpen && (
+        <div
+          className="sidebar-overlay"
+          onClick={() => setSidebarOpen(false)}
+          aria-hidden="true"
+        />
+      )}
 
       {/* ── LEFT SIDEBAR ── */}
-      <aside className={`sidebar ${sidebarOpen ? 'open' : ''}`}>
+      <aside className={`sidebar ${sidebarOpen ? 'open' : ''}`} aria-label="Stocks and assistant navigation">
         <div className="sidebar-header">
           <h1>Quant<span style={{ color: 'var(--color-up)' }}>Edge</span></h1>
           <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: 4, letterSpacing: 1 }}>QUANTITATIVE RESEARCH</div>
@@ -518,6 +531,7 @@ export default function Dashboard() {
           <button
             type="button"
             className={`sidebar-nav-btn ${activeView === 'assistant' ? 'active' : ''}`}
+            aria-pressed={activeView === 'assistant'}
             onClick={() => {
               setActiveView((v) => (v === 'assistant' ? 'dashboard' : 'assistant'))
               setSidebarOpen(false)
@@ -527,18 +541,21 @@ export default function Dashboard() {
             <span>Ask QuantEdge</span>
           </button>
         </div>
-        <div className="stock-list">
+        <div className="stock-list" role="navigation" aria-label="NIFTY 50 Stocks">
           {stocks.map(sym => (
-            <div
+            <button
               key={sym}
+              type="button"
               className={`stock-item ${sym === selected && activeView === 'dashboard' ? 'active' : ''}`}
+              aria-pressed={sym === selected && activeView === 'dashboard'}
               onClick={() => {
                 setSelected(sym)
                 setActiveView('dashboard')
+                setSidebarOpen(false)
               }}
             >
               {sym}
-            </div>
+            </button>
           ))}
         </div>
       </aside>
@@ -563,6 +580,7 @@ export default function Dashboard() {
               <button
                 type="button"
                 className={`aq-launch-btn ${assistantDrawerOpen ? 'active' : ''}`}
+                aria-expanded={assistantDrawerOpen}
                 onClick={() => setAssistantDrawerOpen((v) => !v)}
               >
                 <Sparkles size={15} />
