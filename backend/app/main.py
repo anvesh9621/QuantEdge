@@ -74,6 +74,11 @@ async def websocket_prices(websocket: WebSocket, ticker: str):
         await manager.disconnect(websocket, ticker)
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 def health_check():
     return {"status": "ok", "message": "Stock Market Prediction API is running"}
+
+
+@app.api_route("/health", methods=["GET", "HEAD"])
+def lightweight_health():
+    return {"status": "ok"}

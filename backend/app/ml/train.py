@@ -9,14 +9,14 @@ os.makedirs(MODELS_DIR, exist_ok=True)
 
 FEATURES = ['SMA_20', 'RSI_14', 'daily_return', 'volatility_20']
 
-def train_model(ticker_symbol: str, model_type='rf'):
+def train_model(ticker_symbol: str, model_type='rf', skip_update: bool = False):
     """
     Trains TWO machine learning models for a specific ticker and saves them:
     1. A Classifier for predicting direction (UP/DOWN signal strength)
     2. A Regressor for predicting exact next-day price
     """
     print(f"[{ticker_symbol}] Fetching data and calculating features...")
-    df = get_processed_stock_data(ticker_symbol, for_training=True)
+    df = get_processed_stock_data(ticker_symbol, for_training=True, skip_update=skip_update)
     
     if df.empty or len(df) < 50:
         msg = f"Not enough data to train ({len(df)} rows)."

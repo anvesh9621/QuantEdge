@@ -2,25 +2,38 @@ from fastapi import APIRouter, HTTPException, BackgroundTasks, Depends
 from sqlalchemy.orm import Session
 from datetime import datetime
 from time import time
+import gc
 import json
+import threading
 from app.database.db import get_db
 from app.database.models import PredictionHistory, StockData
 from app.ml.predict import make_prediction
 from app.ml.train import train_model
-from app.services.data_service import get_stock_fundamentals
+from app.services.data_service import bulk_update_stock_data, get_stock_fundamentals
 
 router = APIRouter()
 
-# ── In-memory cache for fundamentals (yfinance is slow & rate-limited) ──────
+# ── In-memory caches ─────────────────────────────────────────────────────────
+_stocks_cache = {"ts": 0.0, "stocks": None}
+STOCKS_CACHE_TTL = 600  # 10 minutes: prevents keep-alive/UI hits from hitting Neon DB
+_train_all_lock = threading.Lock()
+_train_all_state = {"running": False, "last_started": None, "last_finished": None, "last_summary": None}
+
 _fundamentals_cache = {}  # {ticker: {"ts": timestamp, "data": {...}}}
 CACHE_TTL = 300      # 5 minutes for valid data
 FAIL_CACHE_TTL = 120  # 2 minutes for failed/empty results (prevents retry spam)
 
 @router.get("/stocks")
 def get_available_stocks(db: Session = Depends(get_db)):
-    """Returns a list of unique tickers available in the database."""
+    """Returns a list of unique tickers available in the database (cached)."""
+    now = time()
+    if _stocks_cache["stocks"] is not None and (now - _stocks_cache["ts"]) < STOCKS_CACHE_TTL:
+        return {"stocks": _stocks_cache["stocks"]}
     stocks = db.query(StockData.ticker).distinct().all()
-    return {"stocks": [s[0] for s in stocks]}
+    ticker_list = [s[0] for s in stocks]
+    _stocks_cache["stocks"] = ticker_list
+    _stocks_cache["ts"] = now
+    return {"stocks": ticker_list}
 
 @router.get("/history/{ticker}")
 def get_stock_history(ticker: str, db: Session = Depends(get_db)):
@@ -109,25 +122,75 @@ def background_train_model(ticker: str, background_tasks: BackgroundTasks):
     background_tasks.add_task(train_model, ticker, 'rf')
     return {"message": f"Training process started in the background for {ticker}!"}
 
+@router.get("/train_all/status")
+def get_train_all_status():
+    """Returns current or last bulk-retrain status without starting a new job."""
+    return _train_all_state
+
+
 @router.get("/train_all")
-def background_train_all_models(background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    """Triggers bulk model training for ALL stocks in the background via a simple GET request."""
-    DEAD_TICKERS = {'HDFC', 'HDFC.NS', 'MM', 'MM.NS'}
-    tickers = db.query(StockData.ticker).distinct().all()
-    tickers = [
-        t[0] for t in tickers 
-        if t[0].upper() not in DEAD_TICKERS 
-        and t[0].upper().replace('.NS','') not in DEAD_TICKERS
-    ]
-    
+def background_train_all_models(
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    skip_update: bool = False,
+):
+    """Triggers bulk model training for ALL stocks in the background via a single batched Yahoo refresh."""
+    if not _train_all_lock.acquire(blocking=False):
+        return {
+            "status": "already_running",
+            "message": "Bulk training is already in progress.",
+            "state": _train_all_state,
+        }
+
+    try:
+        DEAD_TICKERS = {'HDFC', 'HDFC.NS', 'MM', 'MM.NS'}
+        tickers = db.query(StockData.ticker).distinct().all()
+        tickers = [
+            t[0] for t in tickers
+            if t[0].upper() not in DEAD_TICKERS
+            and t[0].upper().replace('.NS', '') not in DEAD_TICKERS
+        ]
+    except Exception:
+        _train_all_lock.release()
+        raise
+
+    _train_all_state["running"] = True
+    _train_all_state["last_started"] = datetime.utcnow().isoformat() + "Z"
+
     def train_all_task():
-        from app.database.db import SessionLocal
-        for t in tickers:
-            try:
-                with SessionLocal() as session:
-                    train_model(t, 'rf')
-            except Exception as e:
-                print(f"Failed to train {t}: {e}")
-                
+        ok_count = 0
+        fail_count = 0
+        update_summary = None
+        try:
+            if not skip_update:
+                update_summary = bulk_update_stock_data(tickers)
+                print(f"[train_all] Bulk data update summary: {update_summary}")
+
+            for t in tickers:
+                try:
+                    res = train_model(t, 'rf', skip_update=True)
+                    if isinstance(res, dict) and res.get("status") == "success":
+                        ok_count += 1
+                    else:
+                        fail_count += 1
+                except Exception as e:
+                    fail_count += 1
+                    print(f"Failed to train {t}: {e}")
+                finally:
+                    gc.collect()
+        finally:
+            _train_all_state["running"] = False
+            _train_all_state["last_finished"] = datetime.utcnow().isoformat() + "Z"
+            _train_all_state["last_summary"] = {
+                "tickers": len(tickers),
+                "trained": ok_count,
+                "failed": fail_count,
+                "data_update": update_summary,
+            }
+            _train_all_lock.release()
+
     background_tasks.add_task(train_all_task)
-    return {"message": f"Bulk training started in the background for {len(tickers)} stocks! This will take ~5-10 minutes. Check Render logs to see progress."}
+    return {
+        "status": "started",
+        "message": f"Bulk training started in the background for {len(tickers)} stocks.",
+    }

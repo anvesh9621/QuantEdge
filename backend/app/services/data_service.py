@@ -1,11 +1,35 @@
 import pandas as pd
 import yfinance as yf
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date
+from zoneinfo import ZoneInfo
 from app.database.db import engine
 from sqlalchemy import text
 from app.ml.features import calculate_features
 from curl_cffi import requests as cffi_requests
+
+# Some NSE tickers were renamed/restructured on Yahoo Finance
+YAHOO_TICKER_MAP = {
+    "TATAMOTORS": "TMCV",   # Tata Motors restructured: now TMCV (Commercial Vehicles)
+}
+
+
+def to_yf_symbol(ticker_symbol: str) -> str:
+    base = YAHOO_TICKER_MAP.get(ticker_symbol.upper(), ticker_symbol)
+    return f"{base}.NS"
+
+
+def _latest_expected_trading_date() -> date:
+    """Return the latest weekday date whose NSE session could have daily bars."""
+    now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+    d = now_ist.date()
+    # Before 16:00 IST, today's daily close bar is not finalized yet
+    if now_ist.hour < 16:
+        d -= timedelta(days=1)
+    # Roll back weekends to Friday
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
 
 # Create a browser-impersonating session to bypass basic bot protection
 try:
@@ -14,12 +38,12 @@ except Exception as e:
     print(f"Failed to initialize curl_cffi session: {e}. Falling back to default.")
     yf_session = None
 
-def _execute_with_retry(func, ticker_symbol, *args, max_retries=3, **kwargs):
+def _execute_with_retry(func, ticker_symbol, *args, max_retries=1, **kwargs):
     """
-    Executes a function (like yf.download) with exponential backoff retries.
-    Waits 10s, 30s, 90s on failure before giving up.
+    Executes a function (like yf.download) with bounded backoff retries.
+    Avoids multi-minute stalls when Yahoo rate-limits shared cloud IPs.
     """
-    delays = [10, 30, 90]
+    delays = [5, 15]
     
     for attempt in range(max_retries + 1):
         if attempt > 0:
@@ -57,8 +81,9 @@ def get_or_update_stock_data(ticker_symbol: str, skip_update: bool = False) -> p
     if not df.empty:
         df['date'] = pd.to_datetime(df['date']).dt.tz_localize(None)
     
-    yf_ticker = f"{ticker_symbol}.NS"
+    yf_ticker = to_yf_symbol(ticker_symbol)
     today = datetime.today()
+    expected_latest = _latest_expected_trading_date()
     new_data = pd.DataFrame()
     
     if not skip_update:
@@ -66,17 +91,17 @@ def get_or_update_stock_data(ticker_symbol: str, skip_update: bool = False) -> p
             start_date = (today - timedelta(days=1825)).strftime('%Y-%m-%d')
             print(f"[{ticker_symbol}] No DB history. Fetching from {start_date}...")
             try:
-                new_data = _execute_with_retry(yf.download, ticker_symbol, yf_ticker, start=start_date, progress=False, session=yf_session, threads=False)
+                new_data = _execute_with_retry(yf.download, ticker_symbol, yf_ticker, start=start_date, progress=False, threads=False)
             except Exception:
                 print(f"[{ticker_symbol}] Giving up on full history fetch.")
         else:
             max_date = df['date'].max()
-            if (today - max_date).days >= 1:
+            if max_date.date() < expected_latest:
                 start_date = (max_date + timedelta(days=1)).strftime('%Y-%m-%d')
-                end_date = (today + timedelta(days=1)).strftime('%Y-%m-%d')
+                end_date = (expected_latest + timedelta(days=1)).strftime('%Y-%m-%d')
                 print(f"[{ticker_symbol}] Stale DB history. Fetching delta from {start_date} to {end_date}...")
                 try:
-                    new_data = _execute_with_retry(yf.download, ticker_symbol, yf_ticker, start=start_date, end=end_date, progress=False, session=yf_session, threads=False)
+                    new_data = _execute_with_retry(yf.download, ticker_symbol, yf_ticker, start=start_date, end=end_date, progress=False, threads=False)
                 except Exception:
                     print(f"[{ticker_symbol}] Giving up on incremental fetch.")
             
@@ -108,6 +133,139 @@ def get_or_update_stock_data(ticker_symbol: str, skip_update: bool = False) -> p
         
     return df
 
+
+def bulk_update_stock_data(tickers: list[str], chunk_size: int = 25) -> dict:
+    """
+    Refresh OHLCV bars for all given tickers in 1-2 batched yf.download requests
+    instead of 47+ back-to-back single-ticker requests that trigger Yahoo 429 limits.
+    """
+    expected_latest = _latest_expected_trading_date()
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT ticker, MAX(date) AS max_date FROM stock_data GROUP BY ticker")
+        ).fetchall()
+
+    max_dates: dict[str, date | None] = {}
+    for t, md in rows:
+        if md is None:
+            max_dates[t] = None
+        elif hasattr(md, "date"):
+            max_dates[t] = md.date()
+        else:
+            max_dates[t] = pd.to_datetime(md).date()
+
+    stale_tickers: list[str] = []
+    oldest_start: date | None = None
+    for t in tickers:
+        md = max_dates.get(t)
+        if md is None:
+            stale_tickers.append(t)
+            candidate = expected_latest - timedelta(days=1825)
+            oldest_start = candidate if oldest_start is None else min(oldest_start, candidate)
+        elif md < expected_latest:
+            stale_tickers.append(t)
+            candidate = md + timedelta(days=1)
+            oldest_start = candidate if oldest_start is None else min(oldest_start, candidate)
+
+    if not stale_tickers:
+        return {
+            "status": "up_to_date",
+            "expected_latest": expected_latest.isoformat(),
+            "stale_tickers": 0,
+            "rows_inserted": 0,
+            "failed_chunks": 0,
+        }
+
+    start_str = oldest_start.strftime("%Y-%m-%d")
+    end_str = (expected_latest + timedelta(days=1)).strftime("%Y-%m-%d")
+    rows_inserted = 0
+    failed_chunks = 0
+
+    for i in range(0, len(stale_tickers), chunk_size):
+        batch = stale_tickers[i : i + chunk_size]
+        sym_to_tickers: dict[str, list[str]] = {}
+        for t in batch:
+            sym = to_yf_symbol(t)
+            sym_to_tickers.setdefault(sym, []).append(t)
+
+        yf_syms = list(sym_to_tickers.keys())
+        try:
+            raw = yf.download(
+                yf_syms,
+                start=start_str,
+                end=end_str,
+                progress=False,
+                group_by="ticker",
+                threads=False,
+            )
+        except Exception as e:
+            print(f"[BulkUpdate] Batch {i // chunk_size + 1} failed: {e}")
+            failed_chunks += 1
+            if i + chunk_size < len(stale_tickers):
+                time.sleep(2)
+            continue
+
+        if raw is None or raw.empty:
+            failed_chunks += 1
+            if i + chunk_size < len(stale_tickers):
+                time.sleep(2)
+            continue
+
+        for sym, mapped_tickers in sym_to_tickers.items():
+            try:
+                if isinstance(raw.columns, pd.MultiIndex):
+                    if sym not in raw.columns.get_level_values(0):
+                        continue
+                    sub = raw[sym].dropna(how="all").reset_index()
+                else:
+                    sub = raw.dropna(how="all").reset_index()
+            except Exception:
+                continue
+
+            if sub.empty:
+                continue
+
+            rename_map = {
+                "Date": "date",
+                "Open": "open",
+                "High": "high",
+                "Low": "low",
+                "Close": "close",
+                "Volume": "volume",
+            }
+            cols = [c for c in sub.columns if c in rename_map]
+            sub = sub[cols].rename(columns=rename_map)
+            if "date" not in sub.columns or "close" not in sub.columns:
+                continue
+
+            sub["date"] = pd.to_datetime(sub["date"]).dt.tz_localize(None)
+            sub = sub.dropna(subset=["close"])
+
+            for t in mapped_tickers:
+                md = max_dates.get(t)
+                to_insert = sub if md is None else sub[sub["date"].dt.date > md]
+                if to_insert.empty:
+                    continue
+                to_insert = to_insert.drop_duplicates(subset=["date"]).copy()
+                to_insert["ticker"] = t
+                try:
+                    to_insert.to_sql("stock_data", engine, if_exists="append", index=False)
+                    rows_inserted += len(to_insert)
+                except Exception as e:
+                    print(f"[BulkUpdate] Failed to insert rows for {t}: {e}")
+
+        if i + chunk_size < len(stale_tickers):
+            time.sleep(2)
+
+    return {
+        "status": "updated",
+        "expected_latest": expected_latest.isoformat(),
+        "stale_tickers": len(stale_tickers),
+        "rows_inserted": rows_inserted,
+        "failed_chunks": failed_chunks,
+    }
+
+
 def get_processed_stock_data(ticker_symbol: str, for_training=True, skip_update=False) -> pd.DataFrame:
     df = get_or_update_stock_data(ticker_symbol, skip_update=skip_update)
     if df.empty:
@@ -116,12 +274,7 @@ def get_processed_stock_data(ticker_symbol: str, for_training=True, skip_update=
 
 def get_stock_fundamentals(ticker_symbol: str) -> dict:
     try:
-        # Some NSE tickers were renamed/split; map to the correct current Yahoo Finance symbol
-        YAHOO_TICKER_MAP = {
-            "TATAMOTORS": "TMCV",   # Tata Motors restructured: now TMCV (Commercial Vehicles)
-        }
-        yf_ticker_base = YAHOO_TICKER_MAP.get(ticker_symbol.upper(), ticker_symbol)
-        yf_ticker = f"{yf_ticker_base}.NS"
+        yf_ticker = to_yf_symbol(ticker_symbol)
         stock = yf.Ticker(yf_ticker, session=yf_session)
         
         fundamentals = {

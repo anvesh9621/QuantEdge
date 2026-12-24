@@ -1,11 +1,9 @@
-import os
 import gc
-import time
-import random
 import requests
 from app.database.db import SessionLocal
 from app.database.models import StockData
 from app.ml.train import train_model
+from app.services.data_service import bulk_update_stock_data
 
 def train_all_stocks():
     # Log outbound IP to diagnose rate limit sources
@@ -30,6 +28,9 @@ def train_all_stocks():
     print(f"Excluded dead tickers: {DEAD_TICKERS}")
     print(f"Processing {len(tickers)} active tickers...")
     print(f"===========================================================")
+
+    update_summary = bulk_update_stock_data(tickers)
+    print(f"Bulk market data refresh summary: {update_summary}")
     
     successes = []
     failures = []
@@ -38,9 +39,8 @@ def train_all_stocks():
         try:
             print(f"--- Processing {tick} ---")
             
-            with SessionLocal() as db:
-                # Trains the model, which internally fetches yfinance delta beforehand automatically
-                result = train_model(tick, 'rf')
+            # Data was already refreshed in bulk above; train straight from DB
+            result = train_model(tick, 'rf', skip_update=True)
             
             if result and isinstance(result, dict) and result.get("status") == "success":
                 successes.append(tick)
@@ -52,9 +52,6 @@ def train_all_stocks():
             failures.append({"ticker": tick, "reason": str(e)})
         finally:
             gc.collect()
-            delay = random.uniform(1, 3)
-            print(f"Sleeping for {delay:.2f}s before next ticker...\n")
-            time.sleep(delay)
             
     print(f"===========================================================")
     print(f"BULK TRAINING BATCH SUMMARY")
