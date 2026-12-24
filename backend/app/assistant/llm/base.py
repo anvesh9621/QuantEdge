@@ -2,7 +2,7 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 
 class LLMProviderError(RuntimeError):
@@ -32,6 +32,44 @@ class LLMStreamChunk:
     text: str = ""
     done: bool = False
     model_name: Optional[str] = None
+    prompt_tokens: Optional[int] = None
+    completion_tokens: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    description: str
+    parameters_json_schema: Dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ToolCallRequest:
+    id: Optional[str]
+    name: str
+    arguments: Dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ToolExecutionRecord:
+    call_id: Optional[str]
+    name: str
+    response: Dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ToolTurn:
+    assistant_opaque: Any
+    tool_calls: List[ToolCallRequest]
+    tool_results: List[ToolExecutionRecord]
+
+
+@dataclass(frozen=True)
+class LLMStepResult:
+    text: str
+    tool_calls: List[ToolCallRequest]
+    assistant_opaque: Any
+    model_name: str
     prompt_tokens: Optional[int] = None
     completion_tokens: Optional[int] = None
 
@@ -78,6 +116,55 @@ class LLMProvider(ABC):
         max_output_tokens: int = 1024,
     ) -> Iterator[LLMStreamChunk]:
         """Yield incremental text deltas followed by a final done=True chunk."""
+
+    def step_with_tools(
+        self,
+        *,
+        system_prompt: str,
+        messages: List[LLMMessage],
+        tools: List[ToolSpec],
+        tool_turns: List[ToolTurn],
+        temperature: float = 0.2,
+        max_output_tokens: int = 1024,
+    ) -> LLMStepResult:
+        """
+        Execute one turn with optional tool declarations.
+        Providers override this to support function calling; default falls back to plain generate.
+        """
+        del tools, tool_turns
+        resp = self.generate(
+            system_prompt=system_prompt,
+            messages=messages,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+        )
+        return LLMStepResult(
+            text=resp.text,
+            tool_calls=[],
+            assistant_opaque=None,
+            model_name=resp.model_name,
+            prompt_tokens=resp.prompt_tokens,
+            completion_tokens=resp.completion_tokens,
+        )
+
+    def stream_after_tools(
+        self,
+        *,
+        system_prompt: str,
+        messages: List[LLMMessage],
+        tools: List[ToolSpec],
+        tool_turns: List[ToolTurn],
+        temperature: float = 0.2,
+        max_output_tokens: int = 1024,
+    ) -> Iterator[LLMStreamChunk]:
+        """Stream final text after tool calls have already been resolved."""
+        del tools, tool_turns
+        return self.stream(
+            system_prompt=system_prompt,
+            messages=messages,
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+        )
 
 
 class EmbeddingProvider(ABC):

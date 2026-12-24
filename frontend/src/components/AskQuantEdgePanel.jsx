@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
+  AlertTriangle,
   BookOpen,
   Check,
   Copy,
+  Database,
   ExternalLink,
   History,
   MessageSquarePlus,
@@ -40,8 +42,19 @@ const GENERAL_STARTERS = [
   'Explain how NIFTY 50 works.',
   'What is RSI and how do traders interpret it?',
   'Explain the difference between NSE and BSE.',
-  'What is P/E ratio and market capitalization?',
+  'How does QuantEdge generate BUY, SELL, or HOLD signals?',
 ]
+
+function buildStockStarters(symbol) {
+  if (!symbol) return GENERAL_STARTERS
+  const compareTarget = symbol === 'TCS' ? 'INFY' : 'TCS'
+  return [
+    `Analyze ${symbol} using its current data and signal.`,
+    `Why is ${symbol} showing its current QuantEdge prediction?`,
+    `What do ${symbol}'s technical indicators and key stats show?`,
+    `Compare ${symbol} and ${compareTarget} over 1Y.`,
+  ]
+}
 
 function renderFormattedText(text) {
   if (!text) return null
@@ -262,6 +275,21 @@ export default function AskQuantEdgePanel({
 
             if (currentEvent === 'message_start' && data.conversation_id) {
               setActiveConvId(data.conversation_id)
+            } else if (currentEvent === 'tool_calls') {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === tempAssistantId
+                    ? {
+                        ...m,
+                        structured_content: {
+                          ...(m.structured_content || {}),
+                          tool_traces: data.items || [],
+                          key_facts: data.key_facts || [],
+                        },
+                      }
+                    : m
+                )
+              )
             } else if (currentEvent === 'content_delta' && data.text) {
               setMessages((prev) =>
                 prev.map((m) =>
@@ -282,8 +310,13 @@ export default function AskQuantEdgePanel({
                         ...m,
                         id: data.message_id || m.id,
                         model_name: data.model_name,
-                        warnings: data.warnings,
-                        disclaimer: data.disclaimer,
+                        structured_content: {
+                          ...(m.structured_content || {}),
+                          tool_traces: data.tool_traces || m.structured_content?.tool_traces || [],
+                          key_facts: data.key_facts || m.structured_content?.key_facts || [],
+                          warnings: data.warnings || [],
+                          disclaimer: data.disclaimer,
+                        },
                         isStreaming: false,
                       }
                     : m
@@ -423,7 +456,7 @@ export default function AskQuantEdgePanel({
           <span className="aq-context-chip">General market mode</span>
         )}
         <span className="aq-phase-note">
-          Phase 2: RAG knowledge active (live data tools connect in Phase 3)
+          Hybrid RAG + live QuantEdge tools active
         </span>
       </div>
 
@@ -475,7 +508,7 @@ export default function AskQuantEdgePanel({
               Ask about market concepts, technical indicators, or how quantitative trading works.
             </p>
             <div className="aq-starters">
-              {GENERAL_STARTERS.map((q) => (
+              {buildStockStarters(selectedSymbol).map((q) => (
                 <button
                   key={q}
                   type="button"
@@ -499,9 +532,67 @@ export default function AskQuantEdgePanel({
                 {m.content ? (
                   renderFormattedText(m.content)
                 ) : (
-                  <span className="aq-typing">Thinking...</span>
+                  <span className="aq-typing">
+                    {m.structured_content?.tool_traces?.length > 0
+                      ? 'Synthesizing live QuantEdge data...'
+                      : 'Thinking...'}
+                  </span>
                 )}
               </div>
+              {m.role === 'assistant' &&
+                Array.isArray(m.structured_content?.key_facts) &&
+                m.structured_content.key_facts.length > 0 && (
+                  <div className="aq-facts-grid" aria-label="Verified backend facts">
+                    {m.structured_content.key_facts.map((fact, fIdx) => (
+                      <div key={fIdx} className={`aq-fact-card ${fact.is_stale ? 'stale' : ''}`}>
+                        <div className="aq-fact-label">
+                          <span>{fact.label}</span>
+                          {fact.is_stale && (
+                            <span className="aq-stale-tag">
+                              <AlertTriangle size={10} /> STALE
+                            </span>
+                          )}
+                        </div>
+                        <div className="aq-fact-value">{fact.value}</div>
+                        {fact.timestamp && (
+                          <div className="aq-fact-ts">{fact.timestamp}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              {m.role === 'assistant' &&
+                Array.isArray(m.structured_content?.tool_traces) &&
+                m.structured_content.tool_traces.length > 0 && (
+                  <div className="aq-tools-row" aria-label="QuantEdge backend tools used">
+                    <span className="aq-sources-label">
+                      <Database size={12} />
+                      <span>Tools:</span>
+                    </span>
+                    {m.structured_content.tool_traces.map((tr, tIdx) => (
+                      <span
+                        key={`${tr.tool_name}_${tIdx}`}
+                        className={`aq-source-chip ${tr.is_stale ? 'stale' : ''}`}
+                        title={tr.data_timestamp ? `Data timestamp: ${tr.data_timestamp}` : tr.tool_name}
+                      >
+                        {tr.tool_name}
+                        {tr.is_stale ? ' (stale)' : ''}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              {m.role === 'assistant' &&
+                Array.isArray(m.structured_content?.warnings) &&
+                m.structured_content.warnings.length > 0 && (
+                  <div className="aq-warnings-box">
+                    {m.structured_content.warnings.map((w, wIdx) => (
+                      <div key={wIdx} className="aq-warning-line">
+                        <AlertTriangle size={12} />
+                        <span>{w}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               {m.role === 'assistant' && Array.isArray(m.sources) && m.sources.length > 0 && (
                 <div className="aq-sources-row" aria-label="Knowledge sources">
                   <span className="aq-sources-label">

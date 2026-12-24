@@ -43,6 +43,25 @@ class SourceCitation(BaseModel):
     score: Optional[float] = None
 
 
+class ToolTrace(BaseModel):
+    tool_name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    ok: bool
+    duration_ms: float = 0.0
+    data_timestamp: Optional[str] = None
+    is_stale: Optional[bool] = None
+    error: Optional[str] = None
+
+
+class KeyFact(BaseModel):
+    symbol: Optional[str] = None
+    label: str
+    value: str
+    timestamp: Optional[str] = None
+    is_stale: bool = False
+    source_tool: Optional[str] = None
+
+
 class MessageOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -61,6 +80,8 @@ class ChatResponse(BaseModel):
     conversation_id: str
     message: MessageOut
     sources: List[SourceCitation] = Field(default_factory=list)
+    tool_traces: List[ToolTrace] = Field(default_factory=list)
+    key_facts: List[KeyFact] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
     disclaimer: str = "Educational information; not investment advice or a guaranteed outcome."
 
@@ -103,6 +124,7 @@ class AssistantHealthResponse(BaseModel):
     phase: str
     retrieval_backend: Optional[str] = None
     knowledge_documents: Optional[int] = None
+    registered_tools: List[str] = Field(default_factory=list)
     detail: Optional[str] = None
 
 

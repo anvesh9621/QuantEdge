@@ -19,7 +19,6 @@ from app.assistant.services.conversation_service import (
     ASSISTANT_DISCLAIMER,
     ConversationNotFoundError,
     MessageNotFoundError,
-    PHASE2_WARNINGS,
     PHASE_LABEL,
     _prepare_turn,
     create_feedback,
@@ -29,6 +28,7 @@ from app.assistant.services.conversation_service import (
     list_conversations,
     stream_chat_reply,
 )
+from app.assistant.tools.registry import ToolRegistry, get_default_tool_registry
 from app.database.db import get_db
 from app.database.models import AssistantDocument
 from app.schemas.assistant import (
@@ -39,8 +39,10 @@ from app.schemas.assistant import (
     ConversationSummary,
     FeedbackRequest,
     FeedbackResponse,
+    KeyFact,
     MessageOut,
     SourceCitation,
+    ToolTrace,
 )
 
 router = APIRouter()
@@ -64,6 +66,7 @@ def assistant_health(
     db: Session = Depends(get_db),
     llm: LLMProvider = Depends(get_llm_provider),
     emb: EmbeddingProvider = Depends(get_embedding_provider),
+    tool_registry: ToolRegistry = Depends(get_default_tool_registry),
 ):
     configured = llm.is_configured()
     detail = None if configured else "GEMINI_API_KEY (or configured provider API key) is missing."
@@ -78,6 +81,7 @@ def assistant_health(
         phase=PHASE_LABEL,
         retrieval_backend=store.backend_name,
         knowledge_documents=doc_count,
+        registered_tools=[t.name for t in tool_registry.list_specs()],
         detail=detail,
     )
 
@@ -89,6 +93,7 @@ def assistant_chat(
     db: Session = Depends(get_db),
     llm: LLMProvider = Depends(get_llm_provider),
     emb: EmbeddingProvider = Depends(get_embedding_provider),
+    tool_registry: ToolRegistry = Depends(get_default_tool_registry),
 ):
     if request.stream:
         try:
@@ -102,6 +107,7 @@ def assistant_chat(
                 session_id=session_id,
                 llm_provider=llm,
                 embedding_provider=emb,
+                tool_registry=tool_registry,
                 prepared=prepared,
             ),
             media_type="text/event-stream",
@@ -118,6 +124,7 @@ def assistant_chat(
             session_id=session_id,
             llm_provider=llm,
             embedding_provider=emb,
+            tool_registry=tool_registry,
         )
     except ConversationNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -127,11 +134,17 @@ def assistant_chat(
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     sources = [SourceCitation.model_validate(s) for s in (assistant_msg.sources or [])]
+    sc = assistant_msg.structured_content or {}
+    traces = [ToolTrace.model_validate(t) for t in (sc.get("tool_traces") or [])]
+    facts = [KeyFact.model_validate(f) for f in (sc.get("key_facts") or [])]
+    warnings = list(sc.get("warnings") or [])
     return ChatResponse(
         conversation_id=conv.id,
         message=MessageOut.model_validate(assistant_msg),
         sources=sources,
-        warnings=PHASE2_WARNINGS,
+        tool_traces=traces,
+        key_facts=facts,
+        warnings=warnings,
         disclaimer=ASSISTANT_DISCLAIMER,
     )
 

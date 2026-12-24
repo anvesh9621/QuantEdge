@@ -889,6 +889,81 @@ a.aq-source-chip:hover {
   border-color: var(--color-up);
 }
 
+.aq-facts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.aq-fact-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.aq-fact-card.stale,
+.aq-source-chip.stale {
+  border-color: rgba(250, 205, 0, 0.55);
+}
+
+.aq-fact-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 0.7rem;
+  color: var(--text-secondary);
+  text-transform: uppercase;
+}
+
+.aq-stale-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--color-hold);
+  font-weight: 600;
+}
+
+.aq-fact-value {
+  margin-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.aq-fact-ts {
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  color: var(--text-muted);
+}
+
+.aq-tools-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.aq-warnings-box {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.aq-warning-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 0.74rem;
+  color: var(--color-hold);
+}
+
 .aq-message-actions {
   display: flex;
   align-items: center;
