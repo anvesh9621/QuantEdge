@@ -311,10 +311,12 @@ export default function AskQuantEdgePanel({
                     ? {
                         ...m,
                         id: data.message_id || m.id,
+                        content: data.sanitized_content || m.content,
                         model_name: data.model_name,
                         structured_content: {
                           ...(m.structured_content || {}),
                           intent: data.intent,
+                          sections: data.sections || [],
                           tool_traces: data.tool_traces || m.structured_content?.tool_traces || [],
                           key_facts: data.key_facts || m.structured_content?.key_facts || [],
                           analysis_steps: data.analysis_steps || m.structured_content?.analysis_steps || [],
@@ -535,7 +537,19 @@ export default function AskQuantEdgePanel({
                 {m.model_name && <span className="aq-model-tag">{m.model_name}</span>}
               </div>
               <div className="aq-message-body">
-                {m.content ? (
+                {!m.isStreaming &&
+                m.role === 'assistant' &&
+                Array.isArray(m.structured_content?.sections) &&
+                m.structured_content.sections.length >= 2 ? (
+                  <div className="aq-sections" aria-label="Structured analysis sections">
+                    {m.structured_content.sections.map((sec, secIdx) => (
+                      <div key={secIdx} className="aq-section-card">
+                        <h4 className="aq-section-heading">{sec.heading}</h4>
+                        <div className="aq-section-body">{renderFormattedText(sec.content)}</div>
+                      </div>
+                    ))}
+                  </div>
+                ) : m.content ? (
                   renderFormattedText(m.content)
                 ) : (
                   <span className="aq-typing">

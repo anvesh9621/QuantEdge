@@ -956,6 +956,32 @@ a.aq-source-chip:hover {
   gap: 4px;
 }
 
+.aq-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.aq-section-card {
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.aq-section-heading {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--color-up);
+  margin: 0 0 5px;
+  letter-spacing: 0.01em;
+}
+
+.aq-section-body .aq-msg-paragraph:last-child,
+.aq-section-body .aq-msg-list:last-child {
+  margin-bottom: 0;
+}
+
 .aq-warning-line {
   display: flex;
   align-items: flex-start;

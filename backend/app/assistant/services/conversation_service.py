@@ -2,11 +2,12 @@
 
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import time as pytime
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 import uuid
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.assistant.intent_router import (
     ConversationMemory,
@@ -26,10 +27,13 @@ from app.assistant.llm.base import (
 from app.assistant.prompts import PROMPT_VERSION
 from app.assistant.rag.retriever import HybridKnowledgeRetriever, RetrievalResult
 from app.assistant.services.evidence_builder import (
+    assemble_evidence_package,
     build_follow_up_prompts,
     build_orchestrated_system_prompt,
     format_readable_step,
 )
+from app.assistant.services.policy_validator import validate_financial_policy
+from app.assistant.tools import market_tools
 from app.assistant.tools.registry import ToolRegistry, get_default_tool_registry
 from app.database.models import (
     AssistantConversation,
@@ -39,6 +43,7 @@ from app.database.models import (
 from app.schemas.assistant import ChatRequest
 
 logger = logging.getLogger(__name__)
+_ORCHESTRATION_EXECUTOR = ThreadPoolExecutor(max_workers=6, thread_name_prefix="aq_orch")
 
 MAX_HISTORY_MESSAGES = 16
 MAX_TOOL_ROUNDS = 4
@@ -391,23 +396,6 @@ def _filter_tool_specs(registry: ToolRegistry, plan: QueryPlan) -> List[ToolSpec
     return [s for s in specs if s.name in allow]
 
 
-def _execute_tool_with_dedupe(
-    registry: ToolRegistry,
-    *,
-    tool_name: str,
-    arguments: Dict[str, Any],
-    db: Session,
-    request_id: str,
-    call_cache: Dict[Tuple[str, str], dict],
-) -> Tuple[dict, bool]:
-    key = (tool_name, json.dumps(arguments or {}, sort_keys=True))
-    if key in call_cache:
-        return call_cache[key], True
-    res = registry.execute(tool_name, arguments, db, request_id=request_id)
-    call_cache[key] = res
-    return res, False
-
-
 def _extract_comparison_rows(result: Dict[str, Any]) -> List[dict]:
     if not result.get("ok"):
         return []
@@ -415,6 +403,189 @@ def _extract_comparison_rows(result: Dict[str, Any]) -> List[dict]:
     if not isinstance(stocks, list):
         return []
     return list(stocks)
+
+
+def _can_use_worker_sessions(db: Session) -> bool:
+    try:
+        bind = db.get_bind()
+        if bind is None:
+            return False
+        url = getattr(bind, "url", None)
+        if url and getattr(url, "drivername", "").startswith("sqlite") and url.database in (None, "", ":memory:"):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _gather_rag_and_prefetch_parallel(
+    db: Session,
+    *,
+    plan: QueryPlan,
+    query: str,
+    embedding_provider: Optional[EmbeddingProvider],
+    session_id: str,
+) -> Tuple[Optional[RetrievalResult], float]:
+    """Run RAG retrieval concurrently with cold external cache warming when applicable."""
+    should_warm_fundamentals = (
+        plan.needs_rag
+        and plan.needs_tools
+        and bool(plan.symbols)
+        and any(t in plan.allowed_tools for t in ("get_key_statistics", "compare_stocks", "get_stock_snapshot"))
+    )
+    if not should_warm_fundamentals or not _can_use_worker_sessions(db):
+        return _select_rag_evidence(
+            db,
+            plan=plan,
+            query=query,
+            embedding_provider=embedding_provider,
+            session_id=session_id,
+        )
+
+    worker_maker = sessionmaker(autocommit=False, autoflush=False, bind=db.get_bind())
+
+    def _run_rag_worker() -> Tuple[Optional[RetrievalResult], float]:
+        with worker_maker() as worker_db:
+            return _select_rag_evidence(
+                worker_db,
+                plan=plan,
+                query=query,
+                embedding_provider=embedding_provider,
+                session_id=session_id,
+            )
+
+    def _warm_fundamentals_worker() -> None:
+        for sym in plan.symbols[:2]:
+            try:
+                market_tools.get_fundamentals(sym)
+            except Exception:
+                pass
+
+    rag_future = _ORCHESTRATION_EXECUTOR.submit(_run_rag_worker)
+    warm_future = _ORCHESTRATION_EXECUTOR.submit(_warm_fundamentals_worker)
+    rag_result = rag_future.result()
+    try:
+        warm_future.result(timeout=0.05)
+    except Exception:
+        # Non-fatal cache warm-up; tool execution will fetch synchronously if still warm-pending.
+        pass
+    return rag_result
+
+
+def _execute_tool_batch_parallel(
+    db: Session,
+    *,
+    registry: ToolRegistry,
+    tool_calls: List[Any],
+    request_id: str,
+    call_cache: Dict[Tuple[str, str], dict],
+    total_calls_start: int,
+) -> Tuple[
+    List[ToolExecutionRecord],
+    List[dict],
+    List[dict],
+    List[str],
+    List[dict],
+    List[str],
+    List[dict],
+    int,
+    int,
+    float,
+]:
+    """Execute unique uncached tool calls in parallel threads while deduplicating duplicates."""
+    t_batch = pytime.perf_counter()
+    pending_slots: Dict[int, Tuple[Tuple[str, str], Any]] = {}
+    planned_outcomes: Dict[int, Tuple[dict, bool]] = {}
+    seen_in_batch: Dict[Tuple[str, str], int] = {}
+    next_call_count = total_calls_start
+    cache_hits = 0
+
+    for idx, tc in enumerate(tool_calls):
+        key = (tc.name, json.dumps(tc.arguments or {}, sort_keys=True))
+        if key in call_cache:
+            planned_outcomes[idx] = (call_cache[key], True)
+            cache_hits += 1
+        elif key in seen_in_batch:
+            # Deferred: reuse outcome from the first identical call in this same batch
+            planned_outcomes[idx] = ({"__deferred_from__": seen_in_batch[key]}, True)
+            cache_hits += 1
+        elif next_call_count >= MAX_TOTAL_TOOL_CALLS:
+            planned_outcomes[idx] = (
+                {
+                    "ok": False,
+                    "tool_name": tc.name,
+                    "duration_ms": 0.0,
+                    "error": {"code": "tool_limit", "message": "Per-request tool call cap reached."},
+                },
+                False,
+            )
+        else:
+            seen_in_batch[key] = idx
+            pending_slots[idx] = (key, tc)
+            next_call_count += 1
+
+    if len(pending_slots) >= 2 and _can_use_worker_sessions(db):
+        worker_maker = sessionmaker(autocommit=False, autoflush=False, bind=db.get_bind())
+
+        def _exec_in_worker(tool_name: str, arguments: Dict[str, Any]) -> dict:
+            with worker_maker() as worker_db:
+                return registry.execute(tool_name, arguments, worker_db, request_id=request_id)
+
+        futures = {
+            idx: _ORCHESTRATION_EXECUTOR.submit(_exec_in_worker, tc.name, tc.arguments)
+            for idx, (_, tc) in pending_slots.items()
+        }
+        for idx, fut in futures.items():
+            key, _ = pending_slots[idx]
+            res = fut.result()
+            call_cache[key] = res
+            planned_outcomes[idx] = (res, False)
+    else:
+        for idx, (key, tc) in pending_slots.items():
+            res = registry.execute(tc.name, tc.arguments, db, request_id=request_id)
+            call_cache[key] = res
+            planned_outcomes[idx] = (res, False)
+
+    records: List[ToolExecutionRecord] = []
+    traces: List[dict] = []
+    facts: List[dict] = []
+    steps: List[str] = []
+    comparison_rows: List[dict] = []
+    new_warnings: List[str] = []
+    tool_records: List[dict] = []
+
+    for idx, tc in enumerate(tool_calls):
+        res, from_cache = planned_outcomes[idx]
+        if isinstance(res, dict) and "__deferred_from__" in res:
+            res = planned_outcomes[res["__deferred_from__"]][0]
+
+        trace, entry_facts, entry_warnings = _extract_tool_trace_and_facts(tc.name, tc.arguments, res)
+        if not from_cache:
+            traces.append(trace)
+            facts.extend(entry_facts)
+            steps.append(format_readable_step(tc.name, tc.arguments, cached=False))
+            tool_records.append({"tool_name": tc.name, "arguments": tc.arguments, "response": res})
+            if tc.name == "compare_stocks":
+                comparison_rows = _extract_comparison_rows(res)
+        for w in entry_warnings:
+            if w not in new_warnings:
+                new_warnings.append(w)
+
+        records.append(ToolExecutionRecord(call_id=tc.id, name=tc.name, response=res))
+
+    batch_ms = (pytime.perf_counter() - t_batch) * 1000.0
+    return (
+        records,
+        traces,
+        facts,
+        steps,
+        comparison_rows,
+        new_warnings,
+        tool_records,
+        cache_hits,
+        next_call_count,
+        batch_ms,
+    )
 
 
 def _run_tool_loop(
@@ -434,6 +605,7 @@ def _run_tool_loop(
     List[str],
     List[dict],
     List[str],
+    List[dict],
     int,
     Optional[int],
     Optional[int],
@@ -446,6 +618,7 @@ def _run_tool_loop(
     steps: List[str] = []
     comparison_rows: List[dict] = []
     warnings: List[str] = list(BASE_WARNINGS)
+    tool_records: List[dict] = []
     call_cache: Dict[Tuple[str, str], dict] = {}
     cache_hits = 0
     total_calls = 0
@@ -472,51 +645,41 @@ def _run_tool_loop(
             final_text = step.text
             break
 
-        records: List[ToolExecutionRecord] = []
-        executed_calls = []
-        for tc in step.tool_calls:
-            if total_calls >= MAX_TOTAL_TOOL_CALLS:
-                res = {
-                    "ok": False,
-                    "tool_name": tc.name,
-                    "duration_ms": 0.0,
-                    "error": {"code": "tool_limit", "message": "Per-request tool call cap reached."},
-                }
-                from_cache = False
-            else:
-                t_tool = pytime.perf_counter()
-                res, from_cache = _execute_tool_with_dedupe(
-                    tool_registry,
-                    tool_name=tc.name,
-                    arguments=tc.arguments,
-                    db=db,
-                    request_id=request_id,
-                    call_cache=call_cache,
-                )
-                tools_ms += (pytime.perf_counter() - t_tool) * 1000.0
-                if from_cache:
-                    cache_hits += 1
-                else:
-                    total_calls += 1
-
-            trace, new_facts, new_warnings = _extract_tool_trace_and_facts(tc.name, tc.arguments, res)
-            if not from_cache:
-                traces.append(trace)
-                facts.extend(new_facts)
-                steps.append(format_readable_step(tc.name, tc.arguments, cached=False))
-                if tc.name == "compare_stocks":
-                    comparison_rows = _extract_comparison_rows(res)
-            for w in new_warnings:
-                if w not in warnings:
-                    warnings.append(w)
-
-            executed_calls.append(tc)
-            records.append(ToolExecutionRecord(call_id=tc.id, name=tc.name, response=res))
+        (
+            records,
+            batch_traces,
+            batch_facts,
+            batch_steps,
+            batch_cmp,
+            batch_warnings,
+            batch_records,
+            batch_hits,
+            total_calls,
+            batch_ms,
+        ) = _execute_tool_batch_parallel(
+            db,
+            registry=tool_registry,
+            tool_calls=step.tool_calls,
+            request_id=request_id,
+            call_cache=call_cache,
+            total_calls_start=total_calls,
+        )
+        tools_ms += batch_ms
+        cache_hits += batch_hits
+        traces.extend(batch_traces)
+        facts.extend(batch_facts)
+        steps.extend(batch_steps)
+        if batch_cmp:
+            comparison_rows = batch_cmp
+        tool_records.extend(batch_records)
+        for w in batch_warnings:
+            if w not in warnings:
+                warnings.append(w)
 
         tool_turns.append(
             ToolTurn(
                 assistant_opaque=step.assistant_opaque,
-                tool_calls=executed_calls,
+                tool_calls=list(step.tool_calls),
                 tool_results=records,
             )
         )
@@ -529,6 +692,7 @@ def _run_tool_loop(
         steps,
         comparison_rows,
         warnings,
+        tool_records,
         cache_hits,
         prompt_tokens or None,
         completion_tokens or None,
@@ -559,7 +723,7 @@ def generate_chat_reply(
     registry = tool_registry or get_default_tool_registry()
     request_id = uuid.uuid4().hex[:12]
 
-    retrieval, rag_ms = _select_rag_evidence(
+    retrieval, rag_ms = _gather_rag_and_prefetch_parallel(
         db,
         plan=plan,
         query=request.message,
@@ -581,6 +745,7 @@ def generate_chat_reply(
         steps,
         comparison_rows,
         warnings,
+        tool_records,
         cache_hits,
         p_toks,
         c_toks,
@@ -602,6 +767,23 @@ def generate_chat_reply(
 
     if citations:
         steps.append(f"Consulted {len(citations)} QuantEdge knowledge source(s)")
+
+    evidence_pkg = assemble_evidence_package(
+        question=request.message,
+        plan=plan,
+        context=request.context,
+        retrieval=retrieval,
+        citations=citations,
+        tool_records=tool_records,
+        warnings=warnings,
+    )
+    policy_res = validate_financial_policy(final_text, evidence_pkg)
+    validated_text = policy_res.sanitized_text
+    sections_payload = [s.model_dump() for s in policy_res.sections]
+    for pw in policy_res.warnings:
+        if pw not in warnings:
+            warnings.append(pw)
+
     follow_ups = build_follow_up_prompts(plan)
     total_ms = round((pytime.perf_counter() - t_total) * 1000.0, 2)
     next_state = _next_conversation_state(memory, plan, request.context.selected_symbol)
@@ -609,11 +791,12 @@ def generate_chat_reply(
     assistant_msg = AssistantMessage(
         conversation_id=conv.id,
         role="assistant",
-        content=final_text,
+        content=validated_text,
         structured_content={
             "intent": plan.intent,
             "analyzed_symbols": plan.symbols,
             "timeframe": plan.timeframe,
+            "sections": sections_payload,
             "key_facts": facts,
             "tool_traces": traces,
             "analysis_steps": steps,
@@ -636,6 +819,11 @@ def generate_chat_reply(
             "chunk_ids": [c.chunk_id for c in retrieval.chunks] if retrieval else [],
             "tools_invoked": [t["tool_name"] for t in traces],
             "cache_hits": cache_hits,
+            "policy_validation": {
+                "passed": policy_res.passed,
+                "violations": policy_res.violations,
+                "flagged_ungrounded_numbers": policy_res.flagged_ungrounded_numbers,
+            },
             "latency_ms": {"rag_ms": rag_ms, "tools_ms": tools_ms, "llm_ms": llm_ms, "total_ms": total_ms},
             "prompt_tokens": p_toks,
             "completion_tokens": c_toks,
@@ -674,7 +862,7 @@ def stream_chat_reply(
     registry = tool_registry or get_default_tool_registry()
     request_id = uuid.uuid4().hex[:12]
 
-    retrieval, rag_ms = _select_rag_evidence(
+    retrieval, rag_ms = _gather_rag_and_prefetch_parallel(
         db,
         plan=plan,
         query=request.message,
@@ -710,6 +898,7 @@ def stream_chat_reply(
     steps: List[str] = []
     comparison_rows: List[dict] = []
     warnings: List[str] = list(BASE_WARNINGS)
+    tool_records: List[dict] = []
     call_cache: Dict[Tuple[str, str], dict] = {}
     cache_hits = 0
     tools_ms = 0.0
@@ -748,50 +937,41 @@ def stream_chat_reply(
                     direct_text = step.text
                     break
 
-                records: List[ToolExecutionRecord] = []
-                executed_calls = []
-                for tc in step.tool_calls:
-                    if total_calls >= MAX_TOTAL_TOOL_CALLS:
-                        res = {
-                            "ok": False,
-                            "tool_name": tc.name,
-                            "duration_ms": 0.0,
-                            "error": {"code": "tool_limit", "message": "Per-request tool call cap reached."},
-                        }
-                        from_cache = False
-                    else:
-                        t_tool = pytime.perf_counter()
-                        res, from_cache = _execute_tool_with_dedupe(
-                            registry,
-                            tool_name=tc.name,
-                            arguments=tc.arguments,
-                            db=db,
-                            request_id=request_id,
-                            call_cache=call_cache,
-                        )
-                        tools_ms += (pytime.perf_counter() - t_tool) * 1000.0
-                        if from_cache:
-                            cache_hits += 1
-                        else:
-                            total_calls += 1
-
-                    trace, new_facts, new_warnings = _extract_tool_trace_and_facts(tc.name, tc.arguments, res)
-                    if not from_cache:
-                        traces.append(trace)
-                        facts.extend(new_facts)
-                        steps.append(format_readable_step(tc.name, tc.arguments, cached=False))
-                        if tc.name == "compare_stocks":
-                            comparison_rows = _extract_comparison_rows(res)
-                    for w in new_warnings:
-                        if w not in warnings:
-                            warnings.append(w)
-                    executed_calls.append(tc)
-                    records.append(ToolExecutionRecord(call_id=tc.id, name=tc.name, response=res))
+                (
+                    records,
+                    batch_traces,
+                    batch_facts,
+                    batch_steps,
+                    batch_cmp,
+                    batch_warnings,
+                    batch_records,
+                    batch_hits,
+                    total_calls,
+                    batch_ms,
+                ) = _execute_tool_batch_parallel(
+                    db,
+                    registry=registry,
+                    tool_calls=step.tool_calls,
+                    request_id=request_id,
+                    call_cache=call_cache,
+                    total_calls_start=total_calls,
+                )
+                tools_ms += batch_ms
+                cache_hits += batch_hits
+                traces.extend(batch_traces)
+                facts.extend(batch_facts)
+                steps.extend(batch_steps)
+                if batch_cmp:
+                    comparison_rows = batch_cmp
+                tool_records.extend(batch_records)
+                for w in batch_warnings:
+                    if w not in warnings:
+                        warnings.append(w)
 
                 tool_turns.append(
                     ToolTurn(
                         assistant_opaque=step.assistant_opaque,
-                        tool_calls=executed_calls,
+                        tool_calls=list(step.tool_calls),
                         tool_results=records,
                     )
                 )
@@ -850,6 +1030,22 @@ def stream_chat_reply(
         )
         return
 
+    evidence_pkg = assemble_evidence_package(
+        question=request.message,
+        plan=plan,
+        context=request.context,
+        retrieval=retrieval,
+        citations=citations,
+        tool_records=tool_records,
+        warnings=warnings,
+    )
+    policy_res = validate_financial_policy(full_text, evidence_pkg)
+    validated_text = policy_res.sanitized_text
+    sections_payload = [s.model_dump() for s in policy_res.sections]
+    for pw in policy_res.warnings:
+        if pw not in warnings:
+            warnings.append(pw)
+
     llm_ms = round(max(0.0, (pytime.perf_counter() - t_llm_and_tools) * 1000.0 - tools_ms), 2)
     total_ms = round((pytime.perf_counter() - t_total) * 1000.0, 2)
     follow_ups = build_follow_up_prompts(plan)
@@ -858,11 +1054,12 @@ def stream_chat_reply(
     assistant_msg = AssistantMessage(
         conversation_id=conv.id,
         role="assistant",
-        content=full_text,
+        content=validated_text,
         structured_content={
             "intent": plan.intent,
             "analyzed_symbols": plan.symbols,
             "timeframe": plan.timeframe,
+            "sections": sections_payload,
             "key_facts": facts,
             "tool_traces": traces,
             "analysis_steps": steps,
@@ -885,6 +1082,11 @@ def stream_chat_reply(
             "chunk_ids": [c.chunk_id for c in retrieval.chunks] if retrieval else [],
             "tools_invoked": [t["tool_name"] for t in traces],
             "cache_hits": cache_hits,
+            "policy_validation": {
+                "passed": policy_res.passed,
+                "violations": policy_res.violations,
+                "flagged_ungrounded_numbers": policy_res.flagged_ungrounded_numbers,
+            },
             "latency_ms": {
                 "rag_ms": rag_ms,
                 "tools_ms": round(tools_ms, 2),
@@ -912,6 +1114,8 @@ def stream_chat_reply(
             "intent": plan.intent,
             "model_name": model_name,
             "prompt_version": PROMPT_VERSION,
+            "sanitized_content": validated_text if validated_text != full_text else None,
+            "sections": sections_payload,
             "key_facts": facts,
             "tool_traces": traces,
             "analysis_steps": steps,

@@ -32,6 +32,7 @@ from app.assistant.tools.registry import ToolRegistry, get_default_tool_registry
 from app.database.db import get_db
 from app.database.models import AssistantDocument
 from app.schemas.assistant import (
+    AnswerSection,
     AssistantHealthResponse,
     ChatRequest,
     ChatResponse,
@@ -137,11 +138,13 @@ def assistant_chat(
     sc = assistant_msg.structured_content or {}
     traces = [ToolTrace.model_validate(t) for t in (sc.get("tool_traces") or [])]
     facts = [KeyFact.model_validate(f) for f in (sc.get("key_facts") or [])]
+    sections = [AnswerSection.model_validate(sec) for sec in (sc.get("sections") or [])]
     warnings = list(sc.get("warnings") or [])
     return ChatResponse(
         conversation_id=conv.id,
         message=MessageOut.model_validate(assistant_msg),
         intent=sc.get("intent"),
+        sections=sections,
         sources=sources,
         tool_traces=traces,
         key_facts=facts,

@@ -62,6 +62,11 @@ class KeyFact(BaseModel):
     source_tool: Optional[str] = None
 
 
+class AnswerSection(BaseModel):
+    heading: str = Field(min_length=1, max_length=120)
+    content: str = Field(min_length=1, max_length=8000)
+
+
 class MessageOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -80,6 +85,7 @@ class ChatResponse(BaseModel):
     conversation_id: str
     message: MessageOut
     intent: Optional[str] = None
+    sections: List[AnswerSection] = Field(default_factory=list)
     sources: List[SourceCitation] = Field(default_factory=list)
     tool_traces: List[ToolTrace] = Field(default_factory=list)
     key_facts: List[KeyFact] = Field(default_factory=list)
