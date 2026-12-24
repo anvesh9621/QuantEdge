@@ -114,3 +114,54 @@ class AssistantFeedback(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     message = relationship("AssistantMessage", back_populates="feedback_items")
+
+
+class AssistantDocument(Base):
+    __tablename__ = "assistant_documents"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    slug = Column(String(120), index=True, nullable=False)
+    title = Column(String(255), nullable=False)
+    source_name = Column(String(255), nullable=False)
+    source_url = Column(String(500), nullable=True)
+    source_type = Column(String(64), nullable=False, default="internal_documentation")
+    category = Column(String(64), index=True, nullable=False)
+    language = Column(String(16), nullable=False, default="en")
+    access_scope = Column(String(32), index=True, nullable=False, default="public")
+    owner_session_id = Column(String(64), index=True, nullable=True)
+    version = Column(Integer, nullable=False, default=1)
+    content_hash = Column(String(64), nullable=False)
+    status = Column(String(32), index=True, nullable=False, default="active")
+    published_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+    chunks = relationship(
+        "AssistantDocumentChunk",
+        back_populates="document",
+        cascade="all, delete-orphan",
+        order_by="AssistantDocumentChunk.chunk_index.asc()",
+    )
+
+
+class AssistantDocumentChunk(Base):
+    __tablename__ = "assistant_document_chunks"
+
+    id = Column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    document_id = Column(
+        String(36),
+        ForeignKey("assistant_documents.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    chunk_index = Column(Integer, nullable=False)
+    section_heading = Column(String(255), nullable=True)
+    content = Column(Text, nullable=False)
+    token_estimate = Column(Integer, nullable=False)
+    embedding_json = Column(JSON, nullable=True)
+    embedding_model = Column(String(100), nullable=True)
+    embedding_dim = Column(Integer, nullable=True)
+    chunk_metadata = Column(JSON, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+    document = relationship("AssistantDocument", back_populates="chunks")

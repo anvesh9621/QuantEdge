@@ -855,6 +855,40 @@ body {
   font-size: 0.82rem;
 }
 
+.aq-sources-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.aq-sources-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.aq-source-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  text-decoration: none;
+}
+
+a.aq-source-chip:hover {
+  color: var(--color-up);
+  border-color: var(--color-up);
+}
+
 .aq-message-actions {
   display: flex;
   align-items: center;

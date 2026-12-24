@@ -39,6 +39,8 @@ class SourceCitation(BaseModel):
     title: str
     url: Optional[str] = None
     document_id: str
+    section_heading: Optional[str] = None
+    score: Optional[float] = None
 
 
 class MessageOut(BaseModel):
@@ -99,4 +101,37 @@ class AssistantHealthResponse(BaseModel):
     embedding_provider: str
     embedding_model: str
     phase: str
+    retrieval_backend: Optional[str] = None
+    knowledge_documents: Optional[int] = None
     detail: Optional[str] = None
+
+
+class KnowledgeDocumentIn(BaseModel):
+    slug: str = Field(min_length=2, max_length=120, pattern=r"^[a-zA-Z0-9_-]+$")
+    title: str = Field(min_length=2, max_length=255)
+    content: str = Field(min_length=10, max_length=200000)
+    source_name: str = Field(min_length=2, max_length=255)
+    source_url: Optional[str] = Field(default=None, max_length=500)
+    source_type: str = Field(default="internal_documentation", max_length=64)
+    category: str = Field(min_length=2, max_length=64)
+    language: str = Field(default="en", max_length=16)
+    access_scope: Literal["public", "private"] = "public"
+    topics: List[str] = Field(default_factory=list)
+
+
+class KnowledgeDocumentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    slug: str
+    title: str
+    source_name: str
+    source_url: Optional[str] = None
+    source_type: str
+    category: str
+    language: str
+    access_scope: str
+    version: int
+    status: str
+    updated_at: datetime
+    chunk_count: int = 0

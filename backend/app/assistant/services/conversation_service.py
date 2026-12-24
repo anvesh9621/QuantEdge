@@ -1,4 +1,4 @@
-"""Conversation persistence, ownership enforcement, and Phase 1 LLM orchestration."""
+"""Conversation persistence, ownership enforcement, and Phase 2 RAG orchestration."""
 
 import json
 import logging
@@ -7,12 +7,14 @@ from typing import Iterator, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from app.assistant.llm.base import (
+    EmbeddingProvider,
     LLMConfigurationError,
     LLMMessage,
     LLMProvider,
     LLMProviderError,
 )
 from app.assistant.prompts import PROMPT_VERSION, load_system_prompt
+from app.assistant.rag.retriever import HybridKnowledgeRetriever, RetrievalResult
 from app.database.models import (
     AssistantConversation,
     AssistantFeedback,
@@ -23,10 +25,12 @@ from app.schemas.assistant import AssistantContext, ChatRequest
 logger = logging.getLogger(__name__)
 
 MAX_HISTORY_MESSAGES = 16
-PHASE1_DISCLAIMER = "Educational information; not investment advice or a guaranteed outcome."
-PHASE1_WARNINGS = [
-    "Phase 1 foundation mode: live stock prices, chart analytics, ML predictions, and RAG documents connect in Phases 2-3."
+PHASE_LABEL = "phase2_rag"
+ASSISTANT_DISCLAIMER = "Educational information; not investment advice or a guaranteed outcome."
+PHASE2_WARNINGS = [
+    "Phase 2 RAG mode: knowledge-base retrieval active; live market-data & prediction tools connect in Phase 3."
 ]
+_retriever = HybridKnowledgeRetriever()
 
 
 class ConversationNotFoundError(LookupError):
@@ -46,7 +50,9 @@ def _format_sse(event: str, payload: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
-def _build_system_prompt_with_context(context: AssistantContext) -> str:
+def _build_system_prompt_with_context(
+    context: AssistantContext, retrieval: Optional[RetrievalResult] = None
+) -> str:
     base = load_system_prompt()
     ctx_parts = [f"page={context.page}"]
     if context.selected_symbol:
@@ -55,11 +61,56 @@ def _build_system_prompt_with_context(context: AssistantContext) -> str:
         ctx_parts.append(f"chart_range={context.chart_range}")
     if context.chart_type:
         ctx_parts.append(f"chart_type={context.chart_type}")
-    return (
+
+    prompt = (
         f"{base}\n\n"
         f"CURRENT UI CONTEXT (unverified browser state; do NOT claim live values from this):\n"
         f"{', '.join(ctx_parts)}"
     )
+
+    if retrieval and retrieval.chunks:
+        evidence_blocks = []
+        for idx, ch in enumerate(retrieval.chunks, start=1):
+            heading = ch.section_heading or "Overview"
+            evidence_blocks.append(
+                f"[Source {idx} | doc_id={ch.document_id} | title={ch.title} | section={heading} | v{ch.version}]\n"
+                f"{ch.content}"
+            )
+        prompt += (
+            "\n\n<retrieved_reference_material>\n"
+            + "\n\n---\n\n".join(evidence_blocks)
+            + "\n</retrieved_reference_material>"
+        )
+    else:
+        prompt += (
+            "\n\n<retrieved_reference_material>\n"
+            "No high-confidence knowledge-base chunks matched this query. "
+            "If the user asks about QuantEdge-specific internal formulas or private platform details not shown here, state the limitation clearly.\n"
+            "</retrieved_reference_material>"
+        )
+    return prompt
+
+
+def _deduplicate_citations(retrieval: Optional[RetrievalResult]) -> List[dict]:
+    if not retrieval or not retrieval.chunks:
+        return []
+    seen = set()
+    citations: List[dict] = []
+    for ch in retrieval.chunks:
+        key = (ch.document_id, ch.section_heading)
+        if key in seen:
+            continue
+        seen.add(key)
+        citations.append(
+            {
+                "title": ch.title,
+                "url": ch.source_url,
+                "document_id": ch.document_id,
+                "section_heading": ch.section_heading,
+                "score": ch.score,
+            }
+        )
+    return citations
 
 
 def get_owned_conversation(
@@ -179,9 +230,18 @@ def generate_chat_reply(
     request: ChatRequest,
     session_id: str,
     llm_provider: LLMProvider,
+    embedding_provider: Optional[EmbeddingProvider] = None,
 ) -> Tuple[AssistantConversation, AssistantMessage]:
     conv, llm_messages = _prepare_turn(db, request, session_id)
-    system_prompt = _build_system_prompt_with_context(request.context)
+    retrieval = _retriever.retrieve(
+        db,
+        query=request.message,
+        embedding_provider=embedding_provider,
+        session_id=session_id,
+        top_k=4,
+    )
+    citations = _deduplicate_citations(retrieval)
+    system_prompt = _build_system_prompt_with_context(request.context, retrieval)
 
     response = llm_provider.generate(
         system_prompt=system_prompt,
@@ -193,13 +253,17 @@ def generate_chat_reply(
         role="assistant",
         content=response.text,
         structured_content={
-            "warnings": PHASE1_WARNINGS,
-            "disclaimer": PHASE1_DISCLAIMER,
+            "warnings": PHASE2_WARNINGS,
+            "disclaimer": ASSISTANT_DISCLAIMER,
         },
-        sources=[],
+        sources=citations,
         tool_metadata={
-            "phase": "phase1_foundation",
+            "phase": PHASE_LABEL,
             "provider": llm_provider.provider_name,
+            "retrieval_backend": retrieval.backend_used,
+            "used_embeddings": retrieval.used_embeddings,
+            "low_confidence_rag": retrieval.low_confidence,
+            "chunk_ids": [c.chunk_id for c in retrieval.chunks],
             "prompt_tokens": response.prompt_tokens,
             "completion_tokens": response.completion_tokens,
         },
@@ -219,17 +283,27 @@ def stream_chat_reply(
     request: ChatRequest,
     session_id: str,
     llm_provider: LLMProvider,
+    embedding_provider: Optional[EmbeddingProvider] = None,
     prepared: Optional[Tuple[AssistantConversation, List[LLMMessage]]] = None,
 ) -> Iterator[str]:
     conv, llm_messages = prepared if prepared is not None else _prepare_turn(db, request, session_id)
-    system_prompt = _build_system_prompt_with_context(request.context)
+    retrieval = _retriever.retrieve(
+        db,
+        query=request.message,
+        embedding_provider=embedding_provider,
+        session_id=session_id,
+        top_k=4,
+    )
+    citations = _deduplicate_citations(retrieval)
+    system_prompt = _build_system_prompt_with_context(request.context, retrieval)
 
     yield _format_sse(
         "message_start",
         {
             "conversation_id": conv.id,
             "selected_symbol": conv.selected_symbol,
-            "phase": "phase1_foundation",
+            "phase": PHASE_LABEL,
+            "retrieval_backend": retrieval.backend_used,
         },
     )
 
@@ -275,13 +349,17 @@ def stream_chat_reply(
         role="assistant",
         content=full_text,
         structured_content={
-            "warnings": PHASE1_WARNINGS,
-            "disclaimer": PHASE1_DISCLAIMER,
+            "warnings": PHASE2_WARNINGS,
+            "disclaimer": ASSISTANT_DISCLAIMER,
         },
-        sources=[],
+        sources=citations,
         tool_metadata={
-            "phase": "phase1_foundation",
+            "phase": PHASE_LABEL,
             "provider": llm_provider.provider_name,
+            "retrieval_backend": retrieval.backend_used,
+            "used_embeddings": retrieval.used_embeddings,
+            "low_confidence_rag": retrieval.low_confidence,
+            "chunk_ids": [c.chunk_id for c in retrieval.chunks],
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
         },
@@ -293,7 +371,7 @@ def stream_chat_reply(
     db.commit()
     db.refresh(assistant_msg)
 
-    yield _format_sse("sources", {"items": []})
+    yield _format_sse("sources", {"items": citations})
     yield _format_sse(
         "message_complete",
         {
@@ -301,7 +379,7 @@ def stream_chat_reply(
             "message_id": assistant_msg.id,
             "model_name": model_name,
             "prompt_version": PROMPT_VERSION,
-            "warnings": PHASE1_WARNINGS,
-            "disclaimer": PHASE1_DISCLAIMER,
+            "warnings": PHASE2_WARNINGS,
+            "disclaimer": ASSISTANT_DISCLAIMER,
         },
     )

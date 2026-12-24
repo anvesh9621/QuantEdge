@@ -16,6 +16,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.assistant.llm.base import (  # noqa: E402
+    EmbeddingProvider,
     LLMConfigurationError,
     LLMMessage,
     LLMProvider,
@@ -81,6 +82,19 @@ class MockLLMProvider(LLMProvider):
         yield LLMStreamChunk(text="", done=True, model_name=self.model_name, prompt_tokens=10, completion_tokens=11)
 
 
+class MockEmbeddingProvider(EmbeddingProvider):
+    provider_name = "mock"
+    model_name = "mock-emb"
+    dimensions = 8
+
+    def is_configured(self) -> bool:
+        return False
+
+    def embed_texts(self, texts: List[str], *, task_type: str = "RETRIEVAL_DOCUMENT") -> List[List[float]]:
+        del task_type
+        return [[0.0] * self.dimensions for _ in texts]
+
+
 @pytest.fixture()
 def isolated_client(tmp_path):
     db_path = tmp_path / "assistant_phase1.db"
@@ -96,8 +110,10 @@ def isolated_client(tmp_path):
             db.close()
 
     mock_provider = MockLLMProvider()
+    mock_emb = MockEmbeddingProvider()
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_llm_provider] = lambda: mock_provider
+    app.dependency_overrides[get_embedding_provider] = lambda: mock_emb
 
     with TestClient(app) as client:
         yield client, mock_provider, TestingSession

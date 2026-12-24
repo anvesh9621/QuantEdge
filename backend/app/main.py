@@ -4,10 +4,13 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.assistant.llm import get_embedding_provider
+from app.assistant.rag.ingestion import seed_default_knowledge
 from app.database.db import engine, Base, SessionLocal
-from app.database.models import StockData
+from app.database.models import AssistantDocument, StockData
 from app.routes.api import router as api_router
 from app.routes.assistant import router as assistant_router
+from app.routes.assistant_knowledge import router as assistant_knowledge_router
 from app.ws_manager import manager
 
 logging.basicConfig(level=logging.INFO)
@@ -23,14 +26,19 @@ async def lifespan(app: FastAPI):
     # Pre-load all tickers from the DB so the upstream WS subscribes to them
     # immediately, even before any browser client connects.
     try:
-        db = SessionLocal()
-        rows = db.query(StockData.ticker).distinct().all()
-        tickers = [r[0] for r in rows]
-        db.close()
-        manager.set_all_tickers(tickers)
-        logger.info(f"Loaded {len(tickers)} tickers from DB for WS subscription.")
+        with SessionLocal() as db:
+            rows = db.query(StockData.ticker).distinct().all()
+            tickers = [r[0] for r in rows]
+            manager.set_all_tickers(tickers)
+            logger.info(f"Loaded {len(tickers)} tickers from DB for WS subscription.")
+            active_docs = db.query(AssistantDocument).filter(AssistantDocument.status == "active").count()
+            if active_docs == 0:
+                emb = get_embedding_provider()
+                if emb.is_configured():
+                    seed_default_knowledge(db, embedding_provider=emb)
+                    logger.info("Seeded default Ask QuantEdge RAG knowledge base.")
     except Exception as e:
-        logger.error(f"Failed to pre-load tickers at startup: {e}")
+        logger.error(f"Failed startup initialization: {e}")
 
     manager.start()
     yield
@@ -58,6 +66,11 @@ app.add_middleware(
 
 app.include_router(api_router, prefix="/api")
 app.include_router(assistant_router, prefix="/api/assistant", tags=["Ask QuantEdge"])
+app.include_router(
+    assistant_knowledge_router,
+    prefix="/api/assistant/knowledge",
+    tags=["Ask QuantEdge Knowledge Admin"],
+)
 
 
 @app.websocket("/ws/prices/{ticker}")

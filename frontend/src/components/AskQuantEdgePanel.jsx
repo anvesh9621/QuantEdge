@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
+  BookOpen,
   Check,
   Copy,
+  ExternalLink,
   History,
   MessageSquarePlus,
   Send,
@@ -266,6 +268,12 @@ export default function AskQuantEdgePanel({
                   m.id === tempAssistantId ? { ...m, content: (m.content || '') + data.text } : m
                 )
               )
+            } else if (currentEvent === 'sources' && Array.isArray(data.items)) {
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === tempAssistantId ? { ...m, sources: data.items } : m
+                )
+              )
             } else if (currentEvent === 'message_complete') {
               setMessages((prev) =>
                 prev.map((m) =>
@@ -415,7 +423,7 @@ export default function AskQuantEdgePanel({
           <span className="aq-context-chip">General market mode</span>
         )}
         <span className="aq-phase-note">
-          Phase 1: general Q&amp;A (live data tools &amp; RAG connect next)
+          Phase 2: RAG knowledge active (live data tools connect in Phase 3)
         </span>
       </div>
 
@@ -494,6 +502,36 @@ export default function AskQuantEdgePanel({
                   <span className="aq-typing">Thinking...</span>
                 )}
               </div>
+              {m.role === 'assistant' && Array.isArray(m.sources) && m.sources.length > 0 && (
+                <div className="aq-sources-row" aria-label="Knowledge sources">
+                  <span className="aq-sources-label">
+                    <BookOpen size={12} />
+                    <span>Sources:</span>
+                  </span>
+                  {m.sources.map((src, sIdx) =>
+                    src.url ? (
+                      <a
+                        key={`${src.document_id}_${sIdx}`}
+                        href={src.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="aq-source-chip"
+                      >
+                        <span>
+                          {src.title}
+                          {src.section_heading ? ` · ${src.section_heading}` : ''}
+                        </span>
+                        <ExternalLink size={11} />
+                      </a>
+                    ) : (
+                      <span key={`${src.document_id}_${sIdx}`} className="aq-source-chip">
+                        {src.title}
+                        {src.section_heading ? ` · ${src.section_heading}` : ''}
+                      </span>
+                    )
+                  )}
+                </div>
+              )}
               {m.role === 'assistant' && !m.isStreaming && m.content && (
                 <div className="aq-message-actions">
                   <button

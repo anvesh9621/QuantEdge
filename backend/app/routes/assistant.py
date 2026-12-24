@@ -14,11 +14,13 @@ from app.assistant.llm import (
     get_embedding_provider,
     get_llm_provider,
 )
+from app.assistant.rag.vector_store import get_vector_store
 from app.assistant.services.conversation_service import (
+    ASSISTANT_DISCLAIMER,
     ConversationNotFoundError,
     MessageNotFoundError,
-    PHASE1_DISCLAIMER,
-    PHASE1_WARNINGS,
+    PHASE2_WARNINGS,
+    PHASE_LABEL,
     _prepare_turn,
     create_feedback,
     delete_conversation,
@@ -28,6 +30,7 @@ from app.assistant.services.conversation_service import (
     stream_chat_reply,
 )
 from app.database.db import get_db
+from app.database.models import AssistantDocument
 from app.schemas.assistant import (
     AssistantHealthResponse,
     ChatRequest,
@@ -37,6 +40,7 @@ from app.schemas.assistant import (
     FeedbackRequest,
     FeedbackResponse,
     MessageOut,
+    SourceCitation,
 )
 
 router = APIRouter()
@@ -57,18 +61,23 @@ def require_session_id(
 
 @router.get("/health", response_model=AssistantHealthResponse)
 def assistant_health(
+    db: Session = Depends(get_db),
     llm: LLMProvider = Depends(get_llm_provider),
     emb: EmbeddingProvider = Depends(get_embedding_provider),
 ):
     configured = llm.is_configured()
     detail = None if configured else "GEMINI_API_KEY (or configured provider API key) is missing."
+    store = get_vector_store(db)
+    doc_count = db.query(AssistantDocument).filter(AssistantDocument.status == "active").count()
     return AssistantHealthResponse(
         status="configured" if configured else "unconfigured",
         provider=llm.provider_name,
         model=llm.model_name,
         embedding_provider=emb.provider_name,
         embedding_model=emb.model_name,
-        phase="phase1_foundation",
+        phase=PHASE_LABEL,
+        retrieval_backend=store.backend_name,
+        knowledge_documents=doc_count,
         detail=detail,
     )
 
@@ -79,6 +88,7 @@ def assistant_chat(
     session_id: str = Depends(require_session_id),
     db: Session = Depends(get_db),
     llm: LLMProvider = Depends(get_llm_provider),
+    emb: EmbeddingProvider = Depends(get_embedding_provider),
 ):
     if request.stream:
         try:
@@ -91,6 +101,7 @@ def assistant_chat(
                 request=request,
                 session_id=session_id,
                 llm_provider=llm,
+                embedding_provider=emb,
                 prepared=prepared,
             ),
             media_type="text/event-stream",
@@ -106,6 +117,7 @@ def assistant_chat(
             request=request,
             session_id=session_id,
             llm_provider=llm,
+            embedding_provider=emb,
         )
     except ConversationNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -114,12 +126,13 @@ def assistant_chat(
     except LLMProviderError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
+    sources = [SourceCitation.model_validate(s) for s in (assistant_msg.sources or [])]
     return ChatResponse(
         conversation_id=conv.id,
         message=MessageOut.model_validate(assistant_msg),
-        sources=[],
-        warnings=PHASE1_WARNINGS,
-        disclaimer=PHASE1_DISCLAIMER,
+        sources=sources,
+        warnings=PHASE2_WARNINGS,
+        disclaimer=ASSISTANT_DISCLAIMER,
     )
 
 
