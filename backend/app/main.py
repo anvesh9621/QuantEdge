@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.database.db import engine, Base, SessionLocal
 from app.database.models import StockData
 from app.routes.api import router as api_router
+from app.routes.assistant import router as assistant_router
 from app.ws_manager import manager
 
 logging.basicConfig(level=logging.INFO)
@@ -56,6 +57,7 @@ app.add_middleware(
 )
 
 app.include_router(api_router, prefix="/api")
+app.include_router(assistant_router, prefix="/api/assistant", tags=["Ask QuantEdge"])
 
 
 @app.websocket("/ws/prices/{ticker}")

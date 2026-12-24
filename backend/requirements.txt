@@ -14,3 +14,4 @@ curl_cffi
 websockets
 protobuf
 grpcio-tools
+google-genai

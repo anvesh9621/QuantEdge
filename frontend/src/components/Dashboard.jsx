@@ -1,5 +1,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { createChart } from 'lightweight-charts'
+import { Sparkles } from 'lucide-react'
+import AskQuantEdgePanel from './AskQuantEdgePanel'
 
 const API = import.meta.env.VITE_API_URL || 'http://localhost:8000'
 // Convert HTTP API URL to WebSocket URL
@@ -265,6 +267,8 @@ export default function Dashboard() {
   const [timeframe, setTimeframe] = useState('1Y')
   
   const [sidebarOpen, setSidebarOpen] = useState(false)
+  const [activeView, setActiveView] = useState('dashboard') // 'dashboard' | 'assistant'
+  const [assistantDrawerOpen, setAssistantDrawerOpen] = useState(false)
 
   useEffect(() => {
     fetch(`${API}/api/stocks`).then(r => r.json()).then(d => setStocks(d.stocks || []))
@@ -510,9 +514,29 @@ export default function Dashboard() {
           <h1>Quant<span style={{ color: 'var(--color-up)' }}>Edge</span></h1>
           <div style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: 4, letterSpacing: 1 }}>QUANTITATIVE RESEARCH</div>
         </div>
+        <div className="sidebar-nav">
+          <button
+            type="button"
+            className={`sidebar-nav-btn ${activeView === 'assistant' ? 'active' : ''}`}
+            onClick={() => {
+              setActiveView((v) => (v === 'assistant' ? 'dashboard' : 'assistant'))
+              setSidebarOpen(false)
+            }}
+          >
+            <Sparkles size={16} />
+            <span>Ask QuantEdge</span>
+          </button>
+        </div>
         <div className="stock-list">
           {stocks.map(sym => (
-            <div key={sym} className={`stock-item ${sym === selected ? 'active' : ''}`} onClick={() => setSelected(sym)}>
+            <div
+              key={sym}
+              className={`stock-item ${sym === selected && activeView === 'dashboard' ? 'active' : ''}`}
+              onClick={() => {
+                setSelected(sym)
+                setActiveView('dashboard')
+              }}
+            >
               {sym}
             </div>
           ))}
@@ -520,10 +544,31 @@ export default function Dashboard() {
       </aside>
 
       {/* ── MAIN CONTENT ── */}
+      {activeView === 'assistant' ? (
+        <main className="main-content aq-page-wrapper">
+          <AskQuantEdgePanel
+            selectedSymbol={selected}
+            chartRange={timeframe}
+            chartType={chartType}
+            mode="page"
+            onClose={() => setActiveView('dashboard')}
+          />
+        </main>
+      ) : (
       <main className="main-content">
         <header className="hud-header">
           <div>
-            <div className="ticker-title">{selected}</div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' }}>
+              <div className="ticker-title">{selected}</div>
+              <button
+                type="button"
+                className={`aq-launch-btn ${assistantDrawerOpen ? 'active' : ''}`}
+                onClick={() => setAssistantDrawerOpen((v) => !v)}
+              >
+                <Sparkles size={15} />
+                <span>Ask QuantEdge</span>
+              </button>
+            </div>
             <div style={{ color: 'var(--text-secondary)', letterSpacing: 1 }}>{fundamentals?.sector || 'Nifty 50'} · {fundamentals?.industry || 'Indian Market'}</div>
           </div>
           {displayPrice > 0 && (
@@ -685,6 +730,19 @@ export default function Dashboard() {
           </div>
         </div>
       </main>
+      )}
+
+      {activeView === 'dashboard' && assistantDrawerOpen && (
+        <aside className="aq-slide-drawer" aria-label="Contextual Ask QuantEdge drawer">
+          <AskQuantEdgePanel
+            selectedSymbol={selected}
+            chartRange={timeframe}
+            chartType={chartType}
+            mode="drawer"
+            onClose={() => setAssistantDrawerOpen(false)}
+          />
+        </aside>
+      )}
 
       {loading && history.length > 0 && (
         <div style={{ position: 'fixed', top: 20, right: 20, background: 'var(--color-up)', color: '#000', padding: '4px 12px', borderRadius: 20, fontSize: 12, fontWeight: 600, zIndex: 100 }}>

@@ -1,0 +1,175 @@
+"""FastAPI routes for Ask QuantEdge (Phase 1 — Foundation)."""
+
+import re
+from typing import List
+from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi.responses import StreamingResponse
+from sqlalchemy.orm import Session
+
+from app.assistant.llm import (
+    EmbeddingProvider,
+    LLMConfigurationError,
+    LLMProvider,
+    LLMProviderError,
+    get_embedding_provider,
+    get_llm_provider,
+)
+from app.assistant.services.conversation_service import (
+    ConversationNotFoundError,
+    MessageNotFoundError,
+    PHASE1_DISCLAIMER,
+    PHASE1_WARNINGS,
+    _prepare_turn,
+    create_feedback,
+    delete_conversation,
+    generate_chat_reply,
+    get_owned_conversation,
+    list_conversations,
+    stream_chat_reply,
+)
+from app.database.db import get_db
+from app.schemas.assistant import (
+    AssistantHealthResponse,
+    ChatRequest,
+    ChatResponse,
+    ConversationDetail,
+    ConversationSummary,
+    FeedbackRequest,
+    FeedbackResponse,
+    MessageOut,
+)
+
+router = APIRouter()
+_SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def require_session_id(
+    x_assistant_session: str = Header(..., alias="X-Assistant-Session"),
+) -> str:
+    cleaned = x_assistant_session.strip()
+    if not _SESSION_RE.match(cleaned):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid X-Assistant-Session header; must be 8-64 URL-safe characters.",
+        )
+    return cleaned
+
+
+@router.get("/health", response_model=AssistantHealthResponse)
+def assistant_health(
+    llm: LLMProvider = Depends(get_llm_provider),
+    emb: EmbeddingProvider = Depends(get_embedding_provider),
+):
+    configured = llm.is_configured()
+    detail = None if configured else "GEMINI_API_KEY (or configured provider API key) is missing."
+    return AssistantHealthResponse(
+        status="configured" if configured else "unconfigured",
+        provider=llm.provider_name,
+        model=llm.model_name,
+        embedding_provider=emb.provider_name,
+        embedding_model=emb.model_name,
+        phase="phase1_foundation",
+        detail=detail,
+    )
+
+
+@router.post("/chat")
+def assistant_chat(
+    request: ChatRequest,
+    session_id: str = Depends(require_session_id),
+    db: Session = Depends(get_db),
+    llm: LLMProvider = Depends(get_llm_provider),
+):
+    if request.stream:
+        try:
+            prepared = _prepare_turn(db, request, session_id)
+        except ConversationNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return StreamingResponse(
+            stream_chat_reply(
+                db,
+                request=request,
+                session_id=session_id,
+                llm_provider=llm,
+                prepared=prepared,
+            ),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    try:
+        conv, assistant_msg = generate_chat_reply(
+            db,
+            request=request,
+            session_id=session_id,
+            llm_provider=llm,
+        )
+    except ConversationNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except LLMConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except LLMProviderError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return ChatResponse(
+        conversation_id=conv.id,
+        message=MessageOut.model_validate(assistant_msg),
+        sources=[],
+        warnings=PHASE1_WARNINGS,
+        disclaimer=PHASE1_DISCLAIMER,
+    )
+
+
+@router.get("/conversations", response_model=List[ConversationSummary])
+def get_conversations(
+    session_id: str = Depends(require_session_id),
+    db: Session = Depends(get_db),
+):
+    return list_conversations(db, session_id=session_id)
+
+
+@router.get("/conversations/{conversation_id}", response_model=ConversationDetail)
+def get_conversation_detail(
+    conversation_id: str,
+    session_id: str = Depends(require_session_id),
+    db: Session = Depends(get_db),
+):
+    try:
+        conv = get_owned_conversation(db, conversation_id, session_id)
+    except ConversationNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return conv
+
+
+@router.delete("/conversations/{conversation_id}")
+def remove_conversation(
+    conversation_id: str,
+    session_id: str = Depends(require_session_id),
+    db: Session = Depends(get_db),
+):
+    try:
+        delete_conversation(db, conversation_id, session_id)
+    except ConversationNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"status": "deleted", "conversation_id": conversation_id}
+
+
+@router.post("/feedback", response_model=FeedbackResponse)
+def submit_feedback(
+    payload: FeedbackRequest,
+    session_id: str = Depends(require_session_id),
+    db: Session = Depends(get_db),
+):
+    try:
+        return create_feedback(
+            db,
+            message_id=payload.message_id,
+            session_id=session_id,
+            rating=payload.rating,
+            comment=payload.comment,
+        )
+    except MessageNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
