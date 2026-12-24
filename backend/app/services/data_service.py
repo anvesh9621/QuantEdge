@@ -394,3 +394,55 @@ def get_stock_fundamentals(ticker_symbol: str) -> dict:
     except Exception as e:
         print(f"Critical error fetching fundamentals for {ticker_symbol}: {e}")
         return {}
+
+
+def get_intraday_stock_data(ticker_symbol: str) -> list[dict]:
+    """Fetch today's 1-minute intraday bars from Yahoo v8 chart (IST-shifted unix seconds)."""
+    yf_ticker = to_yf_symbol(ticker_symbol)
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        try:
+            r = requests.get(
+                f"https://{host}/v8/finance/chart/{yf_ticker}?range=1d&interval=1m",
+                headers=_CHART_HEADERS,
+                timeout=5,
+            )
+            if r.status_code != 200:
+                continue
+            results = (r.json().get("chart") or {}).get("result") or []
+            if not results:
+                continue
+            res0 = results[0]
+            timestamps = res0.get("timestamp") or []
+            quotes = ((res0.get("indicators") or {}).get("quote") or [{}])[0]
+            opens = quotes.get("open") or []
+            highs = quotes.get("high") or []
+            lows = quotes.get("low") or []
+            closes = quotes.get("close") or []
+            bars = []
+            seen = set()
+            for i, ts in enumerate(timestamps):
+                c = closes[i] if i < len(closes) else None
+                if c is None:
+                    continue
+                # Shift by +05:30 IST so Lightweight Charts renders Indian market hours on X-axis
+                ist_ts = int(ts) + 19800
+                if ist_ts in seen:
+                    continue
+                seen.add(ist_ts)
+                o = opens[i] if i < len(opens) and opens[i] is not None else c
+                h = highs[i] if i < len(highs) and highs[i] is not None else c
+                l_val = lows[i] if i < len(lows) and lows[i] is not None else c
+                bars.append(
+                    {
+                        "time": ist_ts,
+                        "open": round(float(o), 2),
+                        "high": round(float(h), 2),
+                        "low": round(float(l_val), 2),
+                        "close": round(float(c), 2),
+                    }
+                )
+            if bars:
+                return bars
+        except Exception as exc:
+            print(f"[{ticker_symbol}] Intraday fetch error from {host}: {exc}")
+    return []

@@ -11,7 +11,11 @@ from app.database.db import get_db
 from app.database.models import PredictionHistory, StockData
 from app.ml.predict import make_prediction
 from app.ml.train import train_model
-from app.services.data_service import bulk_update_stock_data, get_stock_fundamentals
+from app.services.data_service import (
+    bulk_update_stock_data,
+    get_intraday_stock_data,
+    get_stock_fundamentals,
+)
 
 router = APIRouter()
 
@@ -22,6 +26,8 @@ _train_all_lock = threading.Lock()
 _train_all_state = {"running": False, "last_started": None, "last_finished": None, "last_summary": None}
 
 _fundamentals_cache = {}  # {ticker: {"ts": timestamp, "data": {...}}}
+_intraday_cache = {}      # {ticker: {"ts": timestamp, "data": [...]}}
+INTRADAY_CACHE_TTL = 30
 CACHE_TTL = 300      # 5 minutes for valid data
 FAIL_CACHE_TTL = 120  # 2 minutes for failed/empty results (prevents retry spam)
 
@@ -55,6 +61,20 @@ def get_stock_history(ticker: str, db: Session = Depends(get_db)):
         "close": round(unique_data[date_str].close, 2),
         "volume": unique_data[date_str].volume
     } for date_str in sorted_dates]
+
+
+@router.get("/intraday/{ticker}")
+def get_stock_intraday(ticker: str):
+    """Returns 1-minute intraday bars for the LIVE chart view (cached 30s)."""
+    now = time()
+    cached = _intraday_cache.get(ticker)
+    if cached and (now - cached["ts"]) < INTRADAY_CACHE_TTL:
+        return cached["data"]
+    bars = get_intraday_stock_data(ticker)
+    if bars:
+        _intraday_cache[ticker] = {"ts": now, "data": bars}
+        return bars
+    return cached["data"] if cached else []
 
 @router.get("/predict/{ticker}")
 def predict_stock(ticker: str, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):

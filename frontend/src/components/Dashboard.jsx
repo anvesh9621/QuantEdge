@@ -36,13 +36,75 @@ function LivePriceScroller({ value, decimals = 2, prefix = "₹", suffix = "" })
 }
 
 // ── CHART (TradingView lightweight-charts v4) ──────────────────────────────
-function AdvancedChart({ data, type, timeframe }) {
+function buildLiveBar(prevBar, tick, timeframe, type, fallbackClose) {
+  if (!tick || !tick.price || tick.price <= 0) return null
+  const price = tick.price
+
+  if (timeframe === 'LIVE') {
+    const istSec = Math.floor((tick.timeMs || Date.now()) / 1000) + 19800
+    let barTime = type === 'candle' ? Math.floor(istSec / 60) * 60 : istSec
+    if (prevBar && barTime < prevBar.time) {
+      barTime = prevBar.time
+    }
+    if (prevBar && prevBar.time === barTime) {
+      return {
+        time: barTime,
+        open: prevBar.open,
+        high: Math.max(prevBar.high, price),
+        low: Math.min(prevBar.low, price),
+        close: price,
+      }
+    }
+    return {
+      time: barTime,
+      open: prevBar ? prevBar.close : price,
+      high: price,
+      low: price,
+      close: price,
+    }
+  }
+
+  const barTime = tick.dateStr
+  if (!barTime || (prevBar && barTime < prevBar.time)) return null
+  if (prevBar && prevBar.time === barTime) {
+    return {
+      time: barTime,
+      open: prevBar.open,
+      high: Math.max(prevBar.high, tick.dayHigh || price, price),
+      low: Math.min(prevBar.low, tick.dayLow || price, price),
+      close: price,
+    }
+  }
+  const open = tick.openPrice || tick.previousClose || (prevBar ? prevBar.close : null) || fallbackClose || price
+  return {
+    time: barTime,
+    open,
+    high: Math.max(open, tick.dayHigh || price, price),
+    low: Math.min(open, tick.dayLow || price, price),
+    close: price,
+  }
+}
+
+function AdvancedChart({ data, intradayData, type, timeframe, liveTick, fallbackClose }) {
   const ref = useRef(null)
   const chartRef = useRef(null)
   const seriesRef = useRef(null)
+  const liveBarRef = useRef(null)
+  const lastTimeRef = useRef(null)
+  const latestTickRef = useRef(liveTick)
+  const fallbackCloseRef = useRef(fallbackClose)
 
   useEffect(() => {
-    if (!data || data.length === 0 || !ref.current) return
+    latestTickRef.current = liveTick
+  }, [liveTick])
+
+  useEffect(() => {
+    fallbackCloseRef.current = fallbackClose
+  }, [fallbackClose])
+
+  useEffect(() => {
+    const source = timeframe === 'LIVE' && intradayData?.length > 0 ? intradayData : data
+    if (!source || source.length === 0 || !ref.current) return
 
     if (!chartRef.current) {
       const chart = createChart(ref.current, {
@@ -51,9 +113,13 @@ function AdvancedChart({ data, type, timeframe }) {
         grid: { vertLines: { color: 'rgba(42,49,66,0.3)' }, horzLines: { color: 'rgba(42,49,66,0.3)' } },
         crosshair: { mode: 1 },
         rightPriceScale: { borderColor: 'rgba(59,69,91,0.5)' },
-        timeScale: { borderColor: 'rgba(59,69,91,0.5)', timeVisible: true },
+        timeScale: { borderColor: 'rgba(59,69,91,0.5)', timeVisible: timeframe === 'LIVE', secondsVisible: timeframe === 'LIVE' },
       })
       chartRef.current = chart
+    } else {
+      chartRef.current.applyOptions({
+        timeScale: { timeVisible: timeframe === 'LIVE', secondsVisible: timeframe === 'LIVE' },
+      })
     }
 
     if (seriesRef.current) {
@@ -61,15 +127,32 @@ function AdvancedChart({ data, type, timeframe }) {
     }
 
     const seen = new Set()
-    const clean = data
-      .filter(d => d.time && !isNaN(+d.open) && !isNaN(+d.high) && !isNaN(+d.low) && !isNaN(+d.close))
-      .sort((a, b) => (a.time > b.time ? 1 : -1))
+    const clean = source
+      .filter(d => d.time !== undefined && d.time !== null && !isNaN(+d.open) && !isNaN(+d.high) && !isNaN(+d.low) && !isNaN(+d.close))
+      .sort((a, b) => (a.time > b.time ? 1 : a.time < b.time ? -1 : 0))
       .filter(d => { if (seen.has(d.time)) return false; seen.add(d.time); return true })
       .map(d => ({ time: d.time, open: +d.open, high: +d.high, low: +d.low, close: +d.close }))
 
     if (clean.length === 0) return
 
-    const lastPrice = clean[clean.length - 1].close
+    const activeTick = latestTickRef.current
+    if (activeTick && activeTick.price > 0) {
+      const last = clean[clean.length - 1]
+      const merged = buildLiveBar(last, activeTick, timeframe, type, fallbackCloseRef.current)
+      if (merged) {
+        if (last.time === merged.time) {
+          clean[clean.length - 1] = merged
+        } else {
+          clean.push(merged)
+        }
+      }
+    }
+
+    const lastBar = clean[clean.length - 1]
+    liveBarRef.current = lastBar
+    lastTimeRef.current = lastBar.time
+
+    const lastPrice = lastBar.close
     const firstPrice = clean[0].close
     const isUp = lastPrice >= firstPrice
 
@@ -95,6 +178,10 @@ function AdvancedChart({ data, type, timeframe }) {
 
     if (timeframe === 'MAX') {
       chartRef.current.timeScale().fitContent()
+    } else if (timeframe === 'LIVE') {
+      const toIndex = clean.length - 1
+      const fromIndex = Math.max(0, toIndex - 120)
+      chartRef.current.timeScale().setVisibleLogicalRange({ from: fromIndex, to: toIndex })
     } else {
       let days = 365;
       if (timeframe.includes('M')) {
@@ -108,7 +195,29 @@ function AdvancedChart({ data, type, timeframe }) {
       chartRef.current.timeScale().setVisibleLogicalRange({ from: fromIndex, to: toIndex })
     }
 
-  }, [data, type, timeframe])
+  }, [data, intradayData, type, timeframe])
+
+  // Smooth real-time updates on every incoming WebSocket tick without recreating the chart
+  useEffect(() => {
+    if (!seriesRef.current || !liveTick || !liveTick.price || liveTick.price <= 0) return
+
+    const nextBar = buildLiveBar(liveBarRef.current, liveTick, timeframe, type, fallbackCloseRef.current)
+    if (!nextBar) return
+
+    const appendedNewBar = nextBar.time !== lastTimeRef.current
+    liveBarRef.current = nextBar
+    lastTimeRef.current = nextBar.time
+
+    if (type === 'area') {
+      seriesRef.current.update({ time: nextBar.time, value: nextBar.close })
+    } else {
+      seriesRef.current.update(nextBar)
+    }
+
+    if (appendedNewBar && chartRef.current) {
+      chartRef.current.timeScale().scrollToRealTime()
+    }
+  }, [liveTick, type, timeframe])
 
   return <div ref={ref} style={{ width: '100%', height: '100%' }} />
 }
@@ -137,6 +246,7 @@ export default function Dashboard() {
   const [stocks, setStocks] = useState([])
   const [selected, setSelected] = useState('RELIANCE')
   const [history, setHistory] = useState([])
+  const [intraday, setIntraday] = useState([])
   const [prediction, setPrediction] = useState(null)
   const [fundamentals, setFundamentals] = useState(null)
   const [lastUpdated, setLastUpdated] = useState(null)
@@ -145,6 +255,7 @@ export default function Dashboard() {
   const [livePrice, setLivePrice] = useState(null)
   const [liveChange, setLiveChange] = useState(null)
   const [liveChangePct, setLiveChangePct] = useState(null)
+  const [liveTick, setLiveTick] = useState(null)
   
   // Connection Status ('connecting', 'live', 'stale')
   const [wsStatus, setWsStatus] = useState('connecting')
@@ -159,19 +270,24 @@ export default function Dashboard() {
     fetch(`${API}/api/stocks`).then(r => r.json()).then(d => setStocks(d.stocks || []))
   }, [])
 
-  // ── 1. Fetch backend API data (History/Predict/Fundamentals) ──
+  // ── 1. Fetch backend API data (History/Intraday/Predict/Fundamentals) ──
   useEffect(() => {
     if (!selected) return
     setFundamentals(null)
     setPrediction(null)
+    setIntraday([])
     setLivePrice(null)
     setLiveChange(null)
     setLiveChangePct(null)
+    setLiveTick(null)
     setLoading(true)
     setSidebarOpen(false)
 
     const historyPromise = fetch(`${API}/api/history/${selected}`)
       .then(r => r.json()).catch(() => [])
+
+    const intradayPromise = fetch(`${API}/api/intraday/${selected}`)
+      .then(r => r.ok ? r.json() : []).catch(() => [])
     
     const predictPromise = fetch(`${API}/api/predict/${selected}`)
       .then(r => r.ok ? r.json() : null).catch(() => null)
@@ -188,6 +304,12 @@ export default function Dashboard() {
     }).catch(err => {
       console.error(err)
       setLoading(false)
+    })
+
+    intradayPromise.then(bars => {
+      if (Array.isArray(bars) && bars.length > 0) {
+        setIntraday(bars)
+      }
     })
 
     fundamentalsPromise.then(fund => {
@@ -229,7 +351,18 @@ export default function Dashboard() {
           const data = JSON.parse(event.data)
           
           if (data.price) {
+            const tsMs = data.time ? Number(data.time) : Date.now()
+            const dateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date(tsMs))
             setLivePrice(data.price)
+            setLiveTick({
+              price: Number(data.price),
+              timeMs: tsMs,
+              dateStr,
+              dayHigh: data.dayHigh ? Number(data.dayHigh) : null,
+              dayLow: data.dayLow ? Number(data.dayLow) : null,
+              openPrice: data.openPrice ? Number(data.openPrice) : null,
+              previousClose: data.previousClose ? Number(data.previousClose) : null,
+            })
             if (data.change !== undefined) setLiveChange(data.change)
             if (data.changePercent !== undefined) setLiveChangePct(data.changePercent)
             setLastUpdated(new Date())
@@ -426,7 +559,7 @@ export default function Dashboard() {
             <div className="panel">
               <div className="chart-toolbar">
                 <div className="timeframe-btns">
-                  {['1M', '6M', '1Y', '5Y', 'MAX'].map(t => (
+                  {['LIVE', '1M', '6M', '1Y', '5Y', 'MAX'].map(t => (
                     <button key={t} className={`toolbar-btn ${timeframe === t ? 'active' : ''}`} onClick={() => setTimeframe(t)}>{t}</button>
                   ))}
                 </div>
@@ -436,7 +569,16 @@ export default function Dashboard() {
                 </div>
               </div>
               <div className="chart-wrapper">
-                {history.length > 0 && <AdvancedChart data={history} type={chartType} timeframe={timeframe} />}
+                {history.length > 0 && (
+                  <AdvancedChart
+                    data={history}
+                    intradayData={intraday}
+                    type={chartType}
+                    timeframe={timeframe}
+                    liveTick={isMarketOpen ? liveTick : null}
+                    fallbackClose={fundamentals?.previous_close || history[history.length - 1]?.close}
+                  />
+                )}
               </div>
             </div>
 

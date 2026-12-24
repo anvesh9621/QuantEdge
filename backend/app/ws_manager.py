@@ -270,6 +270,10 @@ class ConnectionManager:
             result["dayHigh"] = float(pricing_data.dayHigh)
         if pricing_data.dayLow != 0.0:
             result["dayLow"] = float(pricing_data.dayLow)
+        if pricing_data.openPrice != 0.0:
+            result["openPrice"] = float(pricing_data.openPrice)
+        if pricing_data.previousClose != 0.0:
+            result["previousClose"] = float(pricing_data.previousClose)
         if pricing_data.dayVolume != 0:
             result["dayVolume"] = int(pricing_data.dayVolume)
         return result
