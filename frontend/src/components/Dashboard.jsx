@@ -548,7 +548,12 @@ export default function Dashboard() {
         <header className="hud-header">
           <div>
             <div className="ticker-title">{selected}</div>
-            <div style={{ color: 'var(--text-secondary)', letterSpacing: 1 }}>{fundamentals?.sector || 'Nifty 50'} · {fundamentals?.industry || 'Indian Market'}</div>
+            {(() => {
+              const sec = fundamentals?.sector && fundamentals.sector !== 'Unknown' ? fundamentals.sector : 'Nifty 50'
+              const ind = fundamentals?.industry && fundamentals.industry !== 'Unknown' ? fundamentals.industry : 'Indian Market'
+              const label = sec === ind ? sec : `${sec} · ${ind}`
+              return <div style={{ color: 'var(--text-secondary)', letterSpacing: 1 }}>{label}</div>
+            })()}
           </div>
           {displayPrice > 0 && (
             <div className="live-price-container">

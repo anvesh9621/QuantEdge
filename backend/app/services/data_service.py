@@ -275,14 +275,78 @@ def get_processed_stock_data(ticker_symbol: str, for_training=True, skip_update=
         raise ValueError(f"No data available for ticker {ticker_symbol}")
     return calculate_features(df, for_training=for_training)
 
+# Verified Screener.in / NSE sector & industry fallback for QuantEdge's 49 NIFTY 50 tickers
+STOCK_CLASSIFICATION: dict[str, tuple[str, str]] = {
+    "ADANIPORTS": ("Transport Infrastructure", "Port & Port services"),
+    "ASIANPAINT": ("Consumer Durables", "Paints"),
+    "AXISBANK": ("Banks", "Private Sector Bank"),
+    "BAJAJ-AUTO": ("Automobiles", "2/3 Wheelers"),
+    "BAJAJFINSV": ("Finance", "Holding Company"),
+    "BAJFINANCE": ("Finance", "Non Banking Financial Company (NBFC)"),
+    "BHARTIARTL": ("Telecom - Services", "Telecom - Cellular & Fixed line services"),
+    "BPCL": ("Petroleum Products", "Refineries & Marketing"),
+    "BRITANNIA": ("Food Products", "Packaged Foods"),
+    "CIPLA": ("Pharmaceuticals & Biotechnology", "Pharmaceuticals"),
+    "COALINDIA": ("Consumable Fuels", "Coal"),
+    "DRREDDY": ("Pharmaceuticals & Biotechnology", "Pharmaceuticals"),
+    "EICHERMOT": ("Automobiles", "2/3 Wheelers"),
+    "GAIL": ("Gas", "Gas Transmission/Marketing"),
+    "GRASIM": ("Cement & Cement Products", "Cement & Cement Products"),
+    "HCLTECH": ("IT - Software", "Computers - Software & Consulting"),
+    "HDFC": ("Finance", "Housing Finance Company"),
+    "HDFCBANK": ("Banks", "Private Sector Bank"),
+    "HEROMOTOCO": ("Automobiles", "2/3 Wheelers"),
+    "HINDALCO": ("Non - Ferrous Metals", "Aluminium"),
+    "HINDUNILVR": ("Diversified FMCG", "Diversified FMCG"),
+    "ICICIBANK": ("Banks", "Private Sector Bank"),
+    "INDUSINDBK": ("Banks", "Private Sector Bank"),
+    "INFY": ("IT - Software", "Computers - Software & Consulting"),
+    "IOC": ("Petroleum Products", "Refineries & Marketing"),
+    "ITC": ("Diversified FMCG", "Diversified FMCG"),
+    "JSWSTEEL": ("Ferrous Metals", "Iron & Steel"),
+    "KOTAKBANK": ("Banks", "Private Sector Bank"),
+    "LT": ("Construction", "Civil Construction"),
+    "MARUTI": ("Automobiles", "Passenger Cars & Utility Vehicles"),
+    "MM": ("Automobiles", "Passenger Cars & Utility Vehicles"),
+    "NESTLEIND": ("Food Products", "Packaged Foods"),
+    "NTPC": ("Power", "Power Generation"),
+    "ONGC": ("Oil", "Oil Exploration & Production"),
+    "POWERGRID": ("Power", "Power - Transmission"),
+    "RELIANCE": ("Petroleum Products", "Refineries & Marketing"),
+    "SBIN": ("Banks", "Public Sector Bank"),
+    "SHREECEM": ("Cement & Cement Products", "Cement & Cement Products"),
+    "SUNPHARMA": ("Pharmaceuticals & Biotechnology", "Pharmaceuticals"),
+    "TATAMOTORS": ("Agricultural, Commercial & Construction Vehicles", "Commercial Vehicles"),
+    "TATASTEEL": ("Ferrous Metals", "Iron & Steel"),
+    "TCS": ("IT - Software", "Computers - Software & Consulting"),
+    "TECHM": ("IT - Software", "Computers - Software & Consulting"),
+    "TITAN": ("Consumer Durables", "Gems, Jewellery And Watches"),
+    "ULTRACEMCO": ("Cement & Cement Products", "Cement & Cement Products"),
+    "UPL": ("Fertilizers & Agrochemicals", "Pesticides & Agrochemicals"),
+    "VEDL": ("Diversified Metals", "Diversified Metals"),
+    "WIPRO": ("IT - Software", "Computers - Software & Consulting"),
+    "ZEEL": ("Entertainment", "TV Broadcasting & Software Production"),
+}
+
+SCREENER_SLUG_MAP = {
+    "TATAMOTORS": "TMCV",   # Tata Motors is listed as TMCV on Screener
+    "MM":         "M%26M",  # M&M uses URL-encoded ampersand on Screener
+}
+
+
 def get_stock_fundamentals(ticker_symbol: str) -> dict:
     try:
         yf_ticker = to_yf_symbol(ticker_symbol)
+        default_sector, default_industry = STOCK_CLASSIFICATION.get(
+            ticker_symbol.upper(), ("Unknown", "Unknown")
+        )
 
         fundamentals = {
             "market_cap": 0, "volume_today": 0, "volume_avg": 0,
             "fifty_day_avg": 0, "current_price": 0, "previous_close": 0,
-            "pe_ratio": 0, "dividend_yield": 0, "sector": "Unknown", "industry": "Unknown"
+            "pe_ratio": 0, "dividend_yield": 0,
+            "sector": default_sector,
+            "industry": default_industry,
         }
 
         # 1. Yahoo v8 chart meta — crumb-free price/volume/50d stats
@@ -309,13 +373,8 @@ def get_stock_fundamentals(ticker_symbol: str) -> dict:
         except Exception as e:
             print(f"v8 chart fundamentals failed for {ticker_symbol}: {e}")
             
-        # 2. Screener.in — PRIMARY source for P/E and Dividend Yield
+        # 2. Screener.in — PRIMARY source for P/E, Dividend Yield, Sector, and Industry
         #    Covers all NSE stocks, has no rate limits, is free and public.
-        #    Some stocks have a different Screener slug than the NSE ticker.
-        SCREENER_SLUG_MAP = {
-            "TATAMOTORS": "TMCV",   # Tata Motors is listed as TMCV on Screener
-            "MM":         "M-M",    # M&M: not in our 50 but future-proofed
-        }
         screener_slug = SCREENER_SLUG_MAP.get(ticker_symbol.upper(), ticker_symbol.upper())
         
         try:
@@ -337,6 +396,15 @@ def get_stock_fundamentals(ticker_symbol: str) -> dict:
 
             if sres is not None:
                 ssoup = BeautifulSoup(sres.content.decode('utf-8', errors='ignore'), 'html.parser')
+                peer_links = [
+                    a.get_text(strip=True)
+                    for a in ssoup.select('#peers p.sub a')
+                    if a.get_text(strip=True)
+                ]
+                if len(peer_links) >= 1:
+                    fundamentals["sector"] = peer_links[0]
+                if len(peer_links) >= 2:
+                    fundamentals["industry"] = peer_links[1]
                 for li in ssoup.select('#top-ratios li'):
                     name_el = li.find('span', class_='name')
                     val_el  = li.find('span', class_='nowrap')
