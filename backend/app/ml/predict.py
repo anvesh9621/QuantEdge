@@ -1,10 +1,46 @@
+import io
 import os
 import joblib
 import pandas as pd
+from app.database.db import SessionLocal
+from app.database.models import TrainedModel
 from app.services.data_service import get_processed_stock_data
 
 MODELS_DIR = "models"
 FEATURES = ['SMA_20', 'RSI_14', 'daily_return', 'volatility_20']
+
+
+def _load_models(ticker_symbol: str, model_type: str = 'rf'):
+    """Load classifier + regressor from local disk cache or restore from PostgreSQL."""
+    class_model_path = os.path.join(MODELS_DIR, f"{ticker_symbol}_{model_type}.pkl")
+    reg_model_path = os.path.join(MODELS_DIR, f"{ticker_symbol}_{model_type}_reg.pkl")
+
+    if os.path.exists(class_model_path) and os.path.exists(reg_model_path):
+        return joblib.load(class_model_path), joblib.load(reg_model_path)
+
+    try:
+        with SessionLocal() as db:
+            row = (
+                db.query(TrainedModel)
+                .filter(
+                    TrainedModel.ticker == ticker_symbol,
+                    TrainedModel.model_type == model_type,
+                )
+                .first()
+            )
+            if row:
+                os.makedirs(MODELS_DIR, exist_ok=True)
+                with open(class_model_path, "wb") as f:
+                    f.write(row.classifier_blob)
+                with open(reg_model_path, "wb") as f:
+                    f.write(row.regressor_blob)
+                classifier = joblib.load(io.BytesIO(row.classifier_blob))
+                regressor = joblib.load(io.BytesIO(row.regressor_blob))
+                return classifier, regressor
+    except Exception as e:
+        print(f"[{ticker_symbol}] Failed to restore model from DB: {e}")
+
+    return None, None
 
 def _classify_rsi(rsi: float) -> str:
     if rsi >= 70: return "OVERBOUGHT"
@@ -42,18 +78,13 @@ def make_prediction(ticker_symbol: str, model_type='rf'):
       1. Classifier model for directional probability
       2. Regressor model for exact next-day price targeting
     """
-    class_model_path = os.path.join(MODELS_DIR, f"{ticker_symbol}_{model_type}.pkl")
-    reg_model_path = os.path.join(MODELS_DIR, f"{ticker_symbol}_{model_type}_reg.pkl")
-
-    if not os.path.exists(class_model_path) or not os.path.exists(reg_model_path):
+    classifier, regressor = _load_models(ticker_symbol, model_type)
+    if classifier is None or regressor is None:
         return {
             "error": f"Models for {ticker_symbol} not found. Please train first.",
             "decision": "HOLD",
             "current_price": 0,
         }
-
-    classifier = joblib.load(class_model_path)
-    regressor = joblib.load(reg_model_path)
 
     df = get_processed_stock_data(ticker_symbol, for_training=False, skip_update=True)
 

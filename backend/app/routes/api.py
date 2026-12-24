@@ -3,7 +3,9 @@ from sqlalchemy.orm import Session
 from datetime import datetime
 from time import time
 import gc
+import glob
 import json
+import os
 import threading
 from app.database.db import get_db
 from app.database.models import PredictionHistory, StockData
@@ -121,6 +123,19 @@ def background_train_model(ticker: str, background_tasks: BackgroundTasks):
     """Triggers model training in the background. Useful if model is missing."""
     background_tasks.add_task(train_model, ticker, 'rf')
     return {"message": f"Training process started in the background for {ticker}!"}
+
+@router.api_route("/models/refresh", methods=["GET", "POST"])
+def refresh_local_model_cache():
+    """Clears local disk .pkl cache so subsequent predictions reload fresh models from Neon DB."""
+    removed = 0
+    for path in glob.glob(os.path.join("models", "*.pkl")):
+        try:
+            os.remove(path)
+            removed += 1
+        except OSError:
+            pass
+    return {"status": "ok", "cleared": removed}
+
 
 @router.get("/train_all/status")
 def get_train_all_status():

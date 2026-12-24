@@ -1,0 +1,51 @@
+name: Daily Model Retrain
+
+on:
+  schedule:
+    # 16:45 IST (11:15 UTC) Monday-Friday after NSE market close
+    - cron: '15 11 * * 1-5'
+  workflow_dispatch:
+
+concurrency:
+  group: daily-retrain
+  cancel-in-progress: true
+
+jobs:
+  retrain:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12.9
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.9'
+
+      - name: Check DATABASE_URL secret
+        id: check_env
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -z "$DATABASE_URL" ]; then
+            echo "has_db=false" >> "$GITHUB_OUTPUT"
+            echo "DATABASE_URL secret is not configured; skipping external retrain."
+          else
+            echo "has_db=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install backend dependencies
+        if: steps.check_env.outputs.has_db == 'true'
+        run: pip install -r requirements.txt
+
+      - name: Refresh OHLCV data and retrain all models into Neon DB
+        if: steps.check_env.outputs.has_db == 'true'
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: python train_all.py
+
+      - name: Clear Render local model cache so predictions use fresh DB blobs
+        if: steps.check_env.outputs.has_db == 'true'
+        run: curl -fsS -X POST https://quantedge-8mse.onrender.com/api/models/refresh || true

@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, DateTime
+from sqlalchemy import Column, Integer, String, Float, DateTime, LargeBinary, UniqueConstraint
 from datetime import datetime
 from app.database.db import Base
 
@@ -24,3 +24,15 @@ class PredictionHistory(Base):
     confidence = Column(Float)
     risk_level = Column(String)
     reasoning = Column(String)  # We can store a JSON string or comma-separated list
+
+
+class TrainedModel(Base):
+    __tablename__ = "trained_models"
+    __table_args__ = (UniqueConstraint("ticker", "model_type", name="uq_trained_model_ticker_type"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    ticker = Column(String, index=True, nullable=False)
+    model_type = Column(String, default="rf", nullable=False)
+    classifier_blob = Column(LargeBinary, nullable=False)
+    regressor_blob = Column(LargeBinary, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, nullable=False)

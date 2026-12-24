@@ -1,7 +1,13 @@
+import io
 import os
+from datetime import datetime
+
 import joblib
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
-from sklearn.metrics import accuracy_score, mean_absolute_error, mean_squared_error
+from sklearn.metrics import accuracy_score, mean_absolute_error
+
+from app.database.db import SessionLocal
+from app.database.models import TrainedModel
 from app.services.data_service import get_processed_stock_data
 
 MODELS_DIR = "models"
@@ -63,6 +69,41 @@ def train_model(ticker_symbol: str, model_type='rf', skip_update: bool = False):
     reg_model_path = os.path.join(MODELS_DIR, f"{ticker_symbol}_{model_type}_reg.pkl")
     if os.path.exists(reg_model_path): os.remove(reg_model_path) # Auto-delete old huge models
     joblib.dump(regressor, reg_model_path, compress=3) # Add compression!
+
+    # Persist compressed model blobs in PostgreSQL so Render restarts never lose models
+    try:
+        cls_buf = io.BytesIO()
+        reg_buf = io.BytesIO()
+        joblib.dump(classifier, cls_buf, compress=3)
+        joblib.dump(regressor, reg_buf, compress=3)
+        cls_bytes = cls_buf.getvalue()
+        reg_bytes = reg_buf.getvalue()
+        with SessionLocal() as db:
+            existing = (
+                db.query(TrainedModel)
+                .filter(
+                    TrainedModel.ticker == ticker_symbol,
+                    TrainedModel.model_type == model_type,
+                )
+                .first()
+            )
+            if existing:
+                existing.classifier_blob = cls_bytes
+                existing.regressor_blob = reg_bytes
+                existing.updated_at = datetime.utcnow()
+            else:
+                db.add(
+                    TrainedModel(
+                        ticker=ticker_symbol,
+                        model_type=model_type,
+                        classifier_blob=cls_bytes,
+                        regressor_blob=reg_bytes,
+                        updated_at=datetime.utcnow(),
+                    )
+                )
+            db.commit()
+    except Exception as db_exc:
+        print(f"[{ticker_symbol}] Warning: failed to persist model in DB: {db_exc}")
     
     print(f"[{ticker_symbol}] Models saved successfully.\n")
     return {"status": "success", "samples": len(df), "accuracy": acc, "mae": mae}
