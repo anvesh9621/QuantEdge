@@ -1,11 +1,12 @@
 import gc
 import requests
-from app.database.db import SessionLocal
+from app.database.db import Base, SessionLocal, engine
 from app.database.models import StockData
 from app.ml.train import train_model
 from app.services.data_service import bulk_update_stock_data
 
 def train_all_stocks():
+    Base.metadata.create_all(bind=engine)
     # Log outbound IP to diagnose rate limit sources
     try:
         ip = requests.get("https://api.ipify.org", timeout=5).text
@@ -29,7 +30,7 @@ def train_all_stocks():
     print(f"Processing {len(tickers)} active tickers...")
     print(f"===========================================================")
 
-    update_summary = bulk_update_stock_data(tickers)
+    update_summary = bulk_update_stock_data(tickers, max_seconds=120)
     print(f"Bulk market data refresh summary: {update_summary}")
     
     successes = []
