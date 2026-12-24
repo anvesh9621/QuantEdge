@@ -320,11 +320,22 @@ def get_stock_fundamentals(ticker_symbol: str) -> dict:
         
         try:
             from bs4 import BeautifulSoup
-            screener_url = f"https://www.screener.in/company/{screener_slug}/consolidated/"
-            sres = (yf_session.get(screener_url, timeout=7) if yf_session
-                    else __import__('requests').get(screener_url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=7, verify=False))
-            
-            if sres.status_code == 200:
+            sres = None
+            for screener_url in (
+                f"https://www.screener.in/company/{screener_slug}/consolidated/",
+                f"https://www.screener.in/company/{screener_slug}/",
+            ):
+                candidate = (
+                    yf_session.get(screener_url, timeout=7)
+                    if yf_session
+                    else requests.get(screener_url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=7, verify=False)
+                )
+                if candidate.status_code == 200:
+                    sres = candidate
+                    break
+                print(f"Screener.in HTTP {candidate.status_code} for {screener_url}")
+
+            if sres is not None:
                 ssoup = BeautifulSoup(sres.content.decode('utf-8', errors='ignore'), 'html.parser')
                 for li in ssoup.select('#top-ratios li'):
                     name_el = li.find('span', class_='name')
@@ -332,19 +343,21 @@ def get_stock_fundamentals(ticker_symbol: str) -> dict:
                     if not name_el or not val_el:
                         continue
                     name = name_el.text.strip()
+                    val_text = val_el.text.strip()
                     # Strip currency symbols, whitespace, commas; keep digits and dot
-                    raw = val_el.text.strip().replace(',', '')
+                    raw = val_text.replace(',', '')
                     numeric_str = ''.join(c for c in raw if c.isdigit() or c == '.').strip('.')
                     try:
                         numeric_val = float(numeric_str) if numeric_str else 0
                     except ValueError:
                         continue
-                    if 'P/E' in name and fundamentals["pe_ratio"] == 0:
+                    if 'Market Cap' in name and fundamentals["market_cap"] == 0:
+                        # Screener reports Market Cap in Crores (1 Cr = 10,000,000 INR)
+                        fundamentals["market_cap"] = numeric_val * 10_000_000 if 'Cr' in val_text else numeric_val
+                    elif 'P/E' in name and fundamentals["pe_ratio"] == 0:
                         fundamentals["pe_ratio"] = numeric_val
                     elif 'Dividend Yield' in name and fundamentals["dividend_yield"] == 0:
                         fundamentals["dividend_yield"] = numeric_val
-            else:
-                print(f"Screener.in HTTP {sres.status_code} for {screener_slug}")
         except Exception as e:
             print(f"Screener.in scrape failed for {ticker_symbol}: {e}")
 
