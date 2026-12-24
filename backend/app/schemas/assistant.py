@@ -79,9 +79,13 @@ class MessageOut(BaseModel):
 class ChatResponse(BaseModel):
     conversation_id: str
     message: MessageOut
+    intent: Optional[str] = None
     sources: List[SourceCitation] = Field(default_factory=list)
     tool_traces: List[ToolTrace] = Field(default_factory=list)
     key_facts: List[KeyFact] = Field(default_factory=list)
+    analysis_steps: List[str] = Field(default_factory=list)
+    comparison_rows: List[dict[str, Any]] = Field(default_factory=list)
+    follow_up_prompts: List[str] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
     disclaimer: str = "Educational information; not investment advice or a guaranteed outcome."
 

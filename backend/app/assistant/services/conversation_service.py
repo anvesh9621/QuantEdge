@@ -1,12 +1,18 @@
-"""Conversation persistence, ownership enforcement, and Phase 3 hybrid RAG + tool orchestration."""
+"""Conversation persistence, ownership enforcement, and Phase 4 intelligent hybrid orchestration."""
 
 import json
 import logging
 from datetime import datetime
+import time as pytime
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 import uuid
 from sqlalchemy.orm import Session
 
+from app.assistant.intent_router import (
+    ConversationMemory,
+    QueryPlan,
+    build_query_plan,
+)
 from app.assistant.llm.base import (
     EmbeddingProvider,
     LLMConfigurationError,
@@ -14,24 +20,30 @@ from app.assistant.llm.base import (
     LLMProvider,
     LLMProviderError,
     ToolExecutionRecord,
+    ToolSpec,
     ToolTurn,
 )
-from app.assistant.prompts import PROMPT_VERSION, load_system_prompt
+from app.assistant.prompts import PROMPT_VERSION
 from app.assistant.rag.retriever import HybridKnowledgeRetriever, RetrievalResult
+from app.assistant.services.evidence_builder import (
+    build_follow_up_prompts,
+    build_orchestrated_system_prompt,
+    format_readable_step,
+)
 from app.assistant.tools.registry import ToolRegistry, get_default_tool_registry
 from app.database.models import (
     AssistantConversation,
     AssistantFeedback,
     AssistantMessage,
 )
-from app.schemas.assistant import AssistantContext, ChatRequest
+from app.schemas.assistant import ChatRequest
 
 logger = logging.getLogger(__name__)
 
 MAX_HISTORY_MESSAGES = 16
 MAX_TOOL_ROUNDS = 4
 MAX_TOTAL_TOOL_CALLS = 10
-PHASE_LABEL = "phase3_tools"
+PHASE_LABEL = "phase4_orchestrated"
 ASSISTANT_DISCLAIMER = "Educational information; not investment advice or a guaranteed outcome."
 BASE_WARNINGS: List[str] = []
 _retriever = HybridKnowledgeRetriever()
@@ -52,47 +64,6 @@ def _make_title(text: str) -> str:
 
 def _format_sse(event: str, payload: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
-
-
-def _build_system_prompt_with_context(
-    context: AssistantContext, retrieval: Optional[RetrievalResult] = None
-) -> str:
-    base = load_system_prompt()
-    ctx_parts = [f"page={context.page}"]
-    if context.selected_symbol:
-        ctx_parts.append(f"selected_symbol={context.selected_symbol}")
-    if context.chart_range:
-        ctx_parts.append(f"chart_range={context.chart_range}")
-    if context.chart_type:
-        ctx_parts.append(f"chart_type={context.chart_type}")
-
-    prompt = (
-        f"{base}\n\n"
-        f"CURRENT UI CONTEXT (unverified browser state; do NOT claim live values from this):\n"
-        f"{', '.join(ctx_parts)}"
-    )
-
-    if retrieval and retrieval.chunks:
-        evidence_blocks = []
-        for idx, ch in enumerate(retrieval.chunks, start=1):
-            heading = ch.section_heading or "Overview"
-            evidence_blocks.append(
-                f"[Source {idx} | doc_id={ch.document_id} | title={ch.title} | section={heading} | v{ch.version}]\n"
-                f"{ch.content}"
-            )
-        prompt += (
-            "\n\n<retrieved_reference_material>\n"
-            + "\n\n---\n\n".join(evidence_blocks)
-            + "\n</retrieved_reference_material>"
-        )
-    else:
-        prompt += (
-            "\n\n<retrieved_reference_material>\n"
-            "No high-confidence knowledge-base chunks matched this query. "
-            "If the user asks about QuantEdge-specific internal formulas or private platform details not shown here, state the limitation clearly.\n"
-            "</retrieved_reference_material>"
-        )
-    return prompt
 
 
 def _deduplicate_citations(retrieval: Optional[RetrievalResult]) -> List[dict]:
@@ -338,6 +309,114 @@ def _extract_tool_trace_and_facts(
     return trace, facts, warnings
 
 
+def _load_conversation_memory(db: Session, conv: AssistantConversation) -> ConversationMemory:
+    last_assistant = (
+        db.query(AssistantMessage)
+        .filter(
+            AssistantMessage.conversation_id == conv.id,
+            AssistantMessage.role == "assistant",
+        )
+        .order_by(AssistantMessage.created_at.desc())
+        .first()
+    )
+    if last_assistant and isinstance(last_assistant.tool_metadata, dict):
+        state = last_assistant.tool_metadata.get("conversation_state")
+        if isinstance(state, dict):
+            return ConversationMemory(
+                active_symbols=list(state.get("active_symbols") or []),
+                active_timeframe=state.get("active_timeframe"),
+                last_intent=state.get("last_intent"),
+                last_ui_symbol=state.get("last_ui_symbol") or conv.selected_symbol,
+            )
+    return ConversationMemory(
+        active_symbols=[conv.selected_symbol] if conv.selected_symbol else [],
+        last_ui_symbol=conv.selected_symbol,
+    )
+
+
+def _next_conversation_state(
+    prev: ConversationMemory,
+    plan: QueryPlan,
+    ui_symbol: Optional[str],
+) -> dict:
+    active_symbols = plan.symbols if plan.symbols else prev.active_symbols
+    active_tf = plan.timeframe if plan.timeframe else prev.active_timeframe
+    return {
+        "active_symbols": active_symbols,
+        "active_timeframe": active_tf,
+        "last_intent": plan.intent,
+        "last_ui_symbol": ui_symbol or prev.last_ui_symbol,
+    }
+
+
+def _select_rag_evidence(
+    db: Session,
+    *,
+    plan: QueryPlan,
+    query: str,
+    embedding_provider: Optional[EmbeddingProvider],
+    session_id: str,
+) -> Tuple[Optional[RetrievalResult], float]:
+    if not plan.needs_rag or plan.rag_top_k <= 0:
+        return None, 0.0
+    t0 = pytime.perf_counter()
+    res = _retriever.retrieve(
+        db,
+        query=query,
+        embedding_provider=embedding_provider,
+        category=plan.rag_category,
+        session_id=session_id,
+        top_k=plan.rag_top_k,
+    )
+    # Soft fallback to unfiltered search if category filter yielded zero hits
+    if res.low_confidence and plan.rag_category is not None:
+        res = _retriever.retrieve(
+            db,
+            query=query,
+            embedding_provider=embedding_provider,
+            category=None,
+            session_id=session_id,
+            top_k=plan.rag_top_k,
+        )
+    return res, round((pytime.perf_counter() - t0) * 1000.0, 2)
+
+
+def _filter_tool_specs(registry: ToolRegistry, plan: QueryPlan) -> List[ToolSpec]:
+    if not plan.needs_tools:
+        return []
+    specs = registry.list_specs()
+    if not plan.allowed_tools:
+        return specs
+    allow = set(plan.allowed_tools)
+    return [s for s in specs if s.name in allow]
+
+
+def _execute_tool_with_dedupe(
+    registry: ToolRegistry,
+    *,
+    tool_name: str,
+    arguments: Dict[str, Any],
+    db: Session,
+    request_id: str,
+    call_cache: Dict[Tuple[str, str], dict],
+) -> Tuple[dict, bool]:
+    key = (tool_name, json.dumps(arguments or {}, sort_keys=True))
+    if key in call_cache:
+        return call_cache[key], True
+    res = registry.execute(tool_name, arguments, db, request_id=request_id)
+    call_cache[key] = res
+    return res, False
+
+
+def _extract_comparison_rows(result: Dict[str, Any]) -> List[dict]:
+    if not result.get("ok"):
+        return []
+    stocks = (result.get("data") or {}).get("stocks")
+    if not isinstance(stocks, list):
+        return []
+    return list(stocks)
+
+
 def _run_tool_loop(
     db: Session,
     *,
@@ -345,18 +424,36 @@ def _run_tool_loop(
     system_prompt: str,
     llm_messages: List[LLMMessage],
     tool_registry: ToolRegistry,
+    specs: List[ToolSpec],
     request_id: str,
-) -> Tuple[str, List[ToolTurn], List[dict], List[dict], List[str], Optional[int], Optional[int], str]:
-    specs = tool_registry.list_specs()
+) -> Tuple[
+    str,
+    List[ToolTurn],
+    List[dict],
+    List[dict],
+    List[str],
+    List[dict],
+    List[str],
+    int,
+    Optional[int],
+    Optional[int],
+    str,
+    float,
+]:
     tool_turns: List[ToolTurn] = []
     traces: List[dict] = []
     facts: List[dict] = []
+    steps: List[str] = []
+    comparison_rows: List[dict] = []
     warnings: List[str] = list(BASE_WARNINGS)
+    call_cache: Dict[Tuple[str, str], dict] = {}
+    cache_hits = 0
     total_calls = 0
     prompt_tokens = 0
     completion_tokens = 0
     model_name = llm_provider.model_name
     final_text = ""
+    tools_ms = 0.0
 
     for _ in range(MAX_TOOL_ROUNDS):
         step = llm_provider.step_with_tools(
@@ -385,13 +482,30 @@ def _run_tool_loop(
                     "duration_ms": 0.0,
                     "error": {"code": "tool_limit", "message": "Per-request tool call cap reached."},
                 }
+                from_cache = False
             else:
-                total_calls += 1
-                res = tool_registry.execute(tc.name, tc.arguments, db, request_id=request_id)
+                t_tool = pytime.perf_counter()
+                res, from_cache = _execute_tool_with_dedupe(
+                    tool_registry,
+                    tool_name=tc.name,
+                    arguments=tc.arguments,
+                    db=db,
+                    request_id=request_id,
+                    call_cache=call_cache,
+                )
+                tools_ms += (pytime.perf_counter() - t_tool) * 1000.0
+                if from_cache:
+                    cache_hits += 1
+                else:
+                    total_calls += 1
 
             trace, new_facts, new_warnings = _extract_tool_trace_and_facts(tc.name, tc.arguments, res)
-            traces.append(trace)
-            facts.extend(new_facts)
+            if not from_cache:
+                traces.append(trace)
+                facts.extend(new_facts)
+                steps.append(format_readable_step(tc.name, tc.arguments, cached=False))
+                if tc.name == "compare_stocks":
+                    comparison_rows = _extract_comparison_rows(res)
             for w in new_warnings:
                 if w not in warnings:
                     warnings.append(w)
@@ -412,10 +526,14 @@ def _run_tool_loop(
         tool_turns,
         traces,
         facts,
+        steps,
+        comparison_rows,
         warnings,
+        cache_hits,
         prompt_tokens or None,
         completion_tokens or None,
         model_name,
+        round(tools_ms, 2),
     )
 
 
@@ -428,39 +546,79 @@ def generate_chat_reply(
     embedding_provider: Optional[EmbeddingProvider] = None,
     tool_registry: Optional[ToolRegistry] = None,
 ) -> Tuple[AssistantConversation, AssistantMessage]:
+    t_total = pytime.perf_counter()
     conv, llm_messages = _prepare_turn(db, request, session_id)
+    memory = _load_conversation_memory(db, conv)
+    plan = build_query_plan(
+        db,
+        message=request.message,
+        ui_selected_symbol=request.context.selected_symbol,
+        ui_chart_range=request.context.chart_range,
+        memory=memory,
+    )
     registry = tool_registry or get_default_tool_registry()
     request_id = uuid.uuid4().hex[:12]
 
-    retrieval = _retriever.retrieve(
+    retrieval, rag_ms = _select_rag_evidence(
         db,
+        plan=plan,
         query=request.message,
         embedding_provider=embedding_provider,
         session_id=session_id,
-        top_k=4,
     )
     citations = _deduplicate_citations(retrieval)
-    system_prompt = _build_system_prompt_with_context(request.context, retrieval)
+    specs = _filter_tool_specs(registry, plan)
+    system_prompt = build_orchestrated_system_prompt(
+        context=request.context, plan=plan, retrieval=retrieval
+    )
 
-    final_text, _, traces, facts, warnings, p_toks, c_toks, model_name = _run_tool_loop(
+    t_llm_and_tools = pytime.perf_counter()
+    (
+        final_text,
+        _,
+        traces,
+        facts,
+        steps,
+        comparison_rows,
+        warnings,
+        cache_hits,
+        p_toks,
+        c_toks,
+        model_name,
+        tools_ms,
+    ) = _run_tool_loop(
         db,
         llm_provider=llm_provider,
         system_prompt=system_prompt,
         llm_messages=llm_messages,
         tool_registry=registry,
+        specs=specs,
         request_id=request_id,
     )
+    llm_ms = round(max(0.0, (pytime.perf_counter() - t_llm_and_tools) * 1000.0 - tools_ms), 2)
 
     if not final_text:
         raise LLMProviderError("Model exhausted tool rounds without producing a final response.")
+
+    if citations:
+        steps.append(f"Consulted {len(citations)} QuantEdge knowledge source(s)")
+    follow_ups = build_follow_up_prompts(plan)
+    total_ms = round((pytime.perf_counter() - t_total) * 1000.0, 2)
+    next_state = _next_conversation_state(memory, plan, request.context.selected_symbol)
 
     assistant_msg = AssistantMessage(
         conversation_id=conv.id,
         role="assistant",
         content=final_text,
         structured_content={
+            "intent": plan.intent,
+            "analyzed_symbols": plan.symbols,
+            "timeframe": plan.timeframe,
             "key_facts": facts,
             "tool_traces": traces,
+            "analysis_steps": steps,
+            "comparison_rows": comparison_rows,
+            "follow_up_prompts": follow_ups,
             "warnings": warnings,
             "disclaimer": ASSISTANT_DISCLAIMER,
         },
@@ -468,14 +626,20 @@ def generate_chat_reply(
         tool_metadata={
             "request_id": request_id,
             "phase": PHASE_LABEL,
+            "intent": plan.intent,
+            "uses_followup": plan.uses_conversation_followup,
+            "rag_skipped": not plan.needs_rag,
             "provider": llm_provider.provider_name,
-            "retrieval_backend": retrieval.backend_used,
-            "used_embeddings": retrieval.used_embeddings,
-            "low_confidence_rag": retrieval.low_confidence,
-            "chunk_ids": [c.chunk_id for c in retrieval.chunks],
+            "retrieval_backend": retrieval.backend_used if retrieval else "skipped",
+            "used_embeddings": retrieval.used_embeddings if retrieval else False,
+            "low_confidence_rag": retrieval.low_confidence if retrieval else False,
+            "chunk_ids": [c.chunk_id for c in retrieval.chunks] if retrieval else [],
             "tools_invoked": [t["tool_name"] for t in traces],
+            "cache_hits": cache_hits,
+            "latency_ms": {"rag_ms": rag_ms, "tools_ms": tools_ms, "llm_ms": llm_ms, "total_ms": total_ms},
             "prompt_tokens": p_toks,
             "completion_tokens": c_toks,
+            "conversation_state": next_state,
         },
         model_name=model_name,
         prompt_version=PROMPT_VERSION,
@@ -497,19 +661,31 @@ def stream_chat_reply(
     tool_registry: Optional[ToolRegistry] = None,
     prepared: Optional[Tuple[AssistantConversation, List[LLMMessage]]] = None,
 ) -> Iterator[str]:
+    t_total = pytime.perf_counter()
     conv, llm_messages = prepared if prepared is not None else _prepare_turn(db, request, session_id)
+    memory = _load_conversation_memory(db, conv)
+    plan = build_query_plan(
+        db,
+        message=request.message,
+        ui_selected_symbol=request.context.selected_symbol,
+        ui_chart_range=request.context.chart_range,
+        memory=memory,
+    )
     registry = tool_registry or get_default_tool_registry()
     request_id = uuid.uuid4().hex[:12]
 
-    retrieval = _retriever.retrieve(
+    retrieval, rag_ms = _select_rag_evidence(
         db,
+        plan=plan,
         query=request.message,
         embedding_provider=embedding_provider,
         session_id=session_id,
-        top_k=4,
     )
     citations = _deduplicate_citations(retrieval)
-    system_prompt = _build_system_prompt_with_context(request.context, retrieval)
+    specs = _filter_tool_specs(registry, plan)
+    system_prompt = build_orchestrated_system_prompt(
+        context=request.context, plan=plan, retrieval=retrieval
+    )
 
     yield _format_sse(
         "message_start",
@@ -517,7 +693,10 @@ def stream_chat_reply(
             "conversation_id": conv.id,
             "selected_symbol": conv.selected_symbol,
             "phase": PHASE_LABEL,
-            "retrieval_backend": retrieval.backend_used,
+            "intent": plan.intent,
+            "symbols": plan.symbols,
+            "timeframe": plan.timeframe,
+            "retrieval_backend": retrieval.backend_used if retrieval else "skipped",
             "request_id": request_id,
         },
     )
@@ -528,7 +707,13 @@ def stream_chat_reply(
     model_name = llm_provider.model_name
     traces: List[dict] = []
     facts: List[dict] = []
+    steps: List[str] = []
+    comparison_rows: List[dict] = []
     warnings: List[str] = list(BASE_WARNINGS)
+    call_cache: Dict[Tuple[str, str], dict] = {}
+    cache_hits = 0
+    tools_ms = 0.0
+    t_llm_and_tools = pytime.perf_counter()
 
     try:
         supports_native_tools = type(llm_provider).step_with_tools is not LLMProvider.step_with_tools
@@ -542,14 +727,11 @@ def stream_chat_reply(
                     prompt_tokens = chunk.prompt_tokens
                     completion_tokens = chunk.completion_tokens
         else:
-            # Resolve up to MAX_TOOL_ROUNDS - 1 tool turns, then stream final grounded synthesis
-            specs = registry.list_specs()
             tool_turns: List[ToolTurn] = []
             total_calls = 0
             direct_text = ""
 
             for round_idx in range(MAX_TOOL_ROUNDS):
-                # On a follow-up round right after tools returned data, stream final synthesis directly
                 if round_idx > 0 and tool_turns:
                     break
                 step = llm_provider.step_with_tools(
@@ -576,12 +758,30 @@ def stream_chat_reply(
                             "duration_ms": 0.0,
                             "error": {"code": "tool_limit", "message": "Per-request tool call cap reached."},
                         }
+                        from_cache = False
                     else:
-                        total_calls += 1
-                        res = registry.execute(tc.name, tc.arguments, db, request_id=request_id)
+                        t_tool = pytime.perf_counter()
+                        res, from_cache = _execute_tool_with_dedupe(
+                            registry,
+                            tool_name=tc.name,
+                            arguments=tc.arguments,
+                            db=db,
+                            request_id=request_id,
+                            call_cache=call_cache,
+                        )
+                        tools_ms += (pytime.perf_counter() - t_tool) * 1000.0
+                        if from_cache:
+                            cache_hits += 1
+                        else:
+                            total_calls += 1
+
                     trace, new_facts, new_warnings = _extract_tool_trace_and_facts(tc.name, tc.arguments, res)
-                    traces.append(trace)
-                    facts.extend(new_facts)
+                    if not from_cache:
+                        traces.append(trace)
+                        facts.extend(new_facts)
+                        steps.append(format_readable_step(tc.name, tc.arguments, cached=False))
+                        if tc.name == "compare_stocks":
+                            comparison_rows = _extract_comparison_rows(res)
                     for w in new_warnings:
                         if w not in warnings:
                             warnings.append(w)
@@ -596,8 +796,19 @@ def stream_chat_reply(
                     )
                 )
 
-            if traces or facts:
-                yield _format_sse("tool_calls", {"items": traces, "key_facts": facts})
+            if citations:
+                steps.append(f"Consulted {len(citations)} QuantEdge knowledge source(s)")
+
+            if traces or facts or steps or comparison_rows:
+                yield _format_sse(
+                    "tool_calls",
+                    {
+                        "items": traces,
+                        "key_facts": facts,
+                        "analysis_steps": steps,
+                        "comparison_rows": comparison_rows,
+                    },
+                )
 
             if direct_text:
                 parts.append(direct_text)
@@ -639,13 +850,24 @@ def stream_chat_reply(
         )
         return
 
+    llm_ms = round(max(0.0, (pytime.perf_counter() - t_llm_and_tools) * 1000.0 - tools_ms), 2)
+    total_ms = round((pytime.perf_counter() - t_total) * 1000.0, 2)
+    follow_ups = build_follow_up_prompts(plan)
+    next_state = _next_conversation_state(memory, plan, request.context.selected_symbol)
+
     assistant_msg = AssistantMessage(
         conversation_id=conv.id,
         role="assistant",
         content=full_text,
         structured_content={
+            "intent": plan.intent,
+            "analyzed_symbols": plan.symbols,
+            "timeframe": plan.timeframe,
             "key_facts": facts,
             "tool_traces": traces,
+            "analysis_steps": steps,
+            "comparison_rows": comparison_rows,
+            "follow_up_prompts": follow_ups,
             "warnings": warnings,
             "disclaimer": ASSISTANT_DISCLAIMER,
         },
@@ -653,14 +875,25 @@ def stream_chat_reply(
         tool_metadata={
             "request_id": request_id,
             "phase": PHASE_LABEL,
+            "intent": plan.intent,
+            "uses_followup": plan.uses_conversation_followup,
+            "rag_skipped": not plan.needs_rag,
             "provider": llm_provider.provider_name,
-            "retrieval_backend": retrieval.backend_used,
-            "used_embeddings": retrieval.used_embeddings,
-            "low_confidence_rag": retrieval.low_confidence,
-            "chunk_ids": [c.chunk_id for c in retrieval.chunks],
+            "retrieval_backend": retrieval.backend_used if retrieval else "skipped",
+            "used_embeddings": retrieval.used_embeddings if retrieval else False,
+            "low_confidence_rag": retrieval.low_confidence if retrieval else False,
+            "chunk_ids": [c.chunk_id for c in retrieval.chunks] if retrieval else [],
             "tools_invoked": [t["tool_name"] for t in traces],
+            "cache_hits": cache_hits,
+            "latency_ms": {
+                "rag_ms": rag_ms,
+                "tools_ms": round(tools_ms, 2),
+                "llm_ms": llm_ms,
+                "total_ms": total_ms,
+            },
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
+            "conversation_state": next_state,
         },
         model_name=model_name,
         prompt_version=PROMPT_VERSION,
@@ -676,10 +909,14 @@ def stream_chat_reply(
         {
             "conversation_id": conv.id,
             "message_id": assistant_msg.id,
+            "intent": plan.intent,
             "model_name": model_name,
             "prompt_version": PROMPT_VERSION,
             "key_facts": facts,
             "tool_traces": traces,
+            "analysis_steps": steps,
+            "comparison_rows": comparison_rows,
+            "follow_up_prompts": follow_ups,
             "warnings": warnings,
             "disclaimer": ASSISTANT_DISCLAIMER,
         },

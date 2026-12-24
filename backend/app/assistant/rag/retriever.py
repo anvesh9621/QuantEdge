@@ -1,7 +1,8 @@
 """Hybrid knowledge retriever with confidence gating and citation formatting."""
 
 from dataclasses import dataclass
-from typing import List, Optional
+import time
+from typing import Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from app.assistant.llm.base import EmbeddingProvider
@@ -10,6 +11,8 @@ from app.assistant.rag.vector_store import get_vector_store
 MIN_HYBRID_SCORE_SEMANTIC = 0.45
 MIN_VECTOR_SCORE_NO_LEXICAL = 0.56
 MIN_HYBRID_SCORE_LEXICAL = 0.20
+_QUERY_EMB_CACHE: Dict[Tuple[str, str], Tuple[float, List[float]]] = {}
+_QUERY_EMB_TTL_SECONDS = 300.0
 
 
 @dataclass(frozen=True)
@@ -52,12 +55,22 @@ class HybridKnowledgeRetriever:
         used_embeddings = False
 
         if embedding_provider is not None and embedding_provider.is_configured():
-            try:
-                query_vec = embedding_provider.embed_query(query)
-                used_embeddings = bool(query_vec)
-            except Exception:
-                query_vec = None
-                used_embeddings = False
+            cache_key = (embedding_provider.model_name, query.strip().lower())
+            cached = _QUERY_EMB_CACHE.get(cache_key)
+            if cached and (time.time() - cached[0]) < _QUERY_EMB_TTL_SECONDS:
+                query_vec = cached[1]
+                used_embeddings = True
+            else:
+                try:
+                    query_vec = embedding_provider.embed_query(query)
+                    used_embeddings = bool(query_vec)
+                    if used_embeddings and query_vec is not None:
+                        if len(_QUERY_EMB_CACHE) >= 128:
+                            _QUERY_EMB_CACHE.clear()
+                        _QUERY_EMB_CACHE[cache_key] = (time.time(), query_vec)
+                except Exception:
+                    query_vec = None
+                    used_embeddings = False
 
         store = get_vector_store(db)
         candidates = store.search(

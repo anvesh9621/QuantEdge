@@ -964,6 +964,63 @@ a.aq-source-chip:hover {
   color: var(--color-hold);
 }
 
+.aq-compare-wrap {
+  margin-top: 10px;
+  overflow-x: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-surface);
+}
+
+.aq-compare-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+}
+
+.aq-compare-table th,
+.aq-compare-table td {
+  padding: 7px 10px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.aq-compare-table th {
+  color: var(--text-secondary);
+  text-transform: uppercase;
+  font-size: 0.68rem;
+}
+
+.aq-stale-mini {
+  margin-left: 6px;
+  font-size: 0.62rem;
+  color: var(--color-hold);
+  text-transform: uppercase;
+}
+
+.aq-followups {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.aq-followup-btn {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 0.74rem;
+  cursor: pointer;
+}
+
+.aq-followup-btn:hover {
+  color: var(--color-up);
+  border-color: var(--color-up);
+}
+
 .aq-message-actions {
   display: flex;
   align-items: center;

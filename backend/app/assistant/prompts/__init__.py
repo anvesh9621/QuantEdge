@@ -1,7 +1,7 @@
 from pathlib import Path
 
-PROMPT_VERSION = "v3.0-phase3-tools"
-_PROMPT_PATH = Path(__file__).with_name("system_prompt_v3.txt")
+PROMPT_VERSION = "v4.0-phase4-orchestrated"
+_PROMPT_PATH = Path(__file__).with_name("system_prompt_v4.txt")
 
 
 def load_system_prompt() -> str:

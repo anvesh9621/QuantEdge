@@ -400,10 +400,10 @@ def test_hybrid_rag_plus_multi_tool_chat_json_and_streaming(phase3_env):
     app.dependency_overrides[get_embedding_provider] = lambda: ZeroEmbProvider()
 
     with TestClient(app) as client:
-        # Verify /api/assistant/health exposes phase3_tools & registered tools
+        # Verify /api/assistant/health exposes current phase & registered tools
         h = client.get("/api/assistant/health")
         assert h.status_code == 200
-        assert h.json()["phase"] == "phase3_tools"
+        assert h.json()["phase"] == "phase4_orchestrated"
         assert "compare_stocks" in h.json()["registered_tools"]
 
         # JSON mode: combines RAG + 3 live tools

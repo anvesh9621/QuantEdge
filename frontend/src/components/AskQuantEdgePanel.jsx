@@ -285,6 +285,8 @@ export default function AskQuantEdgePanel({
                           ...(m.structured_content || {}),
                           tool_traces: data.items || [],
                           key_facts: data.key_facts || [],
+                          analysis_steps: data.analysis_steps || [],
+                          comparison_rows: data.comparison_rows || [],
                         },
                       }
                     : m
@@ -312,8 +314,12 @@ export default function AskQuantEdgePanel({
                         model_name: data.model_name,
                         structured_content: {
                           ...(m.structured_content || {}),
+                          intent: data.intent,
                           tool_traces: data.tool_traces || m.structured_content?.tool_traces || [],
                           key_facts: data.key_facts || m.structured_content?.key_facts || [],
+                          analysis_steps: data.analysis_steps || m.structured_content?.analysis_steps || [],
+                          comparison_rows: data.comparison_rows || m.structured_content?.comparison_rows || [],
+                          follow_up_prompts: data.follow_up_prompts || [],
                           warnings: data.warnings || [],
                           disclaimer: data.disclaimer,
                         },
@@ -562,22 +568,73 @@ export default function AskQuantEdgePanel({
                   </div>
                 )}
               {m.role === 'assistant' &&
-                Array.isArray(m.structured_content?.tool_traces) &&
-                m.structured_content.tool_traces.length > 0 && (
-                  <div className="aq-tools-row" aria-label="QuantEdge backend tools used">
+                Array.isArray(m.structured_content?.comparison_rows) &&
+                m.structured_content.comparison_rows.length >= 2 && (
+                  <div className="aq-compare-wrap" aria-label="Stock comparison summary">
+                    <table className="aq-compare-table">
+                      <thead>
+                        <tr>
+                          <th>Stock</th>
+                          <th>Price</th>
+                          <th>Return</th>
+                          <th>Signal</th>
+                          <th>RSI</th>
+                          <th>P/E</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {m.structured_content.comparison_rows.map((row) => (
+                          <tr key={row.symbol}>
+                            <td>
+                              <strong>{row.symbol}</strong>
+                              {row.is_stale && <span className="aq-stale-mini">stale</span>}
+                            </td>
+                            <td>{row.current_price != null ? `₹${row.current_price.toFixed(2)}` : '—'}</td>
+                            <td>
+                              {row.period_return_pct != null
+                                ? `${row.period_return_pct >= 0 ? '+' : ''}${row.period_return_pct.toFixed(2)}%`
+                                : '—'}
+                            </td>
+                            <td>{row.decision || '—'}</td>
+                            <td>{row.rsi_14 != null ? row.rsi_14.toFixed(1) : '—'}</td>
+                            <td>{row.pe_ratio != null ? row.pe_ratio.toFixed(1) : '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              {m.role === 'assistant' &&
+                Array.isArray(m.structured_content?.analysis_steps) &&
+                m.structured_content.analysis_steps.length > 0 && (
+                  <div className="aq-tools-row" aria-label="Analysis steps performed">
                     <span className="aq-sources-label">
                       <Database size={12} />
-                      <span>Tools:</span>
+                      <span>Steps:</span>
                     </span>
-                    {m.structured_content.tool_traces.map((tr, tIdx) => (
-                      <span
-                        key={`${tr.tool_name}_${tIdx}`}
-                        className={`aq-source-chip ${tr.is_stale ? 'stale' : ''}`}
-                        title={tr.data_timestamp ? `Data timestamp: ${tr.data_timestamp}` : tr.tool_name}
-                      >
-                        {tr.tool_name}
-                        {tr.is_stale ? ' (stale)' : ''}
+                    {m.structured_content.analysis_steps.map((stepText, sIdx) => (
+                      <span key={sIdx} className="aq-source-chip">
+                        {stepText}
                       </span>
+                    ))}
+                  </div>
+                )}
+              {m.role === 'assistant' &&
+                Array.isArray(m.structured_content?.follow_up_prompts) &&
+                m.structured_content.follow_up_prompts.length > 0 &&
+                !m.isStreaming &&
+                messages[messages.length - 1]?.id === m.id && (
+                  <div className="aq-followups" aria-label="Suggested follow-ups">
+                    {m.structured_content.follow_up_prompts.map((fp) => (
+                      <button
+                        key={fp}
+                        type="button"
+                        className="aq-followup-btn"
+                        onClick={() => sendMessage(fp)}
+                        disabled={streaming}
+                      >
+                        {fp}
+                      </button>
                     ))}
                   </div>
                 )}

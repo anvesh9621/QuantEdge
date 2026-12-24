@@ -141,9 +141,13 @@ def assistant_chat(
     return ChatResponse(
         conversation_id=conv.id,
         message=MessageOut.model_validate(assistant_msg),
+        intent=sc.get("intent"),
         sources=sources,
         tool_traces=traces,
         key_facts=facts,
+        analysis_steps=list(sc.get("analysis_steps") or []),
+        comparison_rows=list(sc.get("comparison_rows") or []),
+        follow_up_prompts=list(sc.get("follow_up_prompts") or []),
         warnings=warnings,
         disclaimer=ASSISTANT_DISCLAIMER,
     )
