@@ -74,6 +74,90 @@ function ToneIcon({ tone }) {
   return null
 }
 
+function SignalPill({ decision }) {
+  if (!decision) return null
+  const upper = String(decision).toUpperCase()
+  const cls = upper === 'BUY' ? 'tone-buy' : upper === 'SELL' ? 'tone-sell' : 'tone-hold'
+  const glyph = upper === 'BUY' ? '▲' : upper === 'SELL' ? '▼' : '◆'
+  return (
+    <span className={`aq-signal-pill ${cls}`} aria-label={`Official QuantEdge signal ${upper}`}>
+      <span aria-hidden="true">{glyph}</span>
+      <span>{upper}</span>
+    </span>
+  )
+}
+
+function CollapsibleSources({ sources, freshnessTimestamp, isStale }) {
+  const hasSources = Array.isArray(sources) && sources.length > 0
+  if (!hasSources && !freshnessTimestamp) return null
+
+  return (
+    <details className="aq-details-accordion">
+      <summary className="aq-details-summary">
+        <span className="aq-summary-label">
+          <BookOpen size={13} />
+          <span>
+            Sources{hasSources ? ` (${sources.length})` : ''} &amp; data freshness
+          </span>
+        </span>
+        <ChevronDown size={14} className="aq-details-chevron" />
+      </summary>
+      <div className="aq-details-body">
+        {(freshnessTimestamp || isStale) && (
+          <div className={`aq-freshness-row ${isStale ? 'is-stale' : ''}`}>
+            <Clock size={11} />
+            <span>
+              {isStale
+                ? `Delayed / stale data (${freshnessTimestamp || 'check date'})`
+                : `Verified data timestamp: ${formatINRInText(freshnessTimestamp)}`}
+            </span>
+          </div>
+        )}
+        {hasSources && (
+          <div className="aq-sources-row" aria-label="Knowledge sources">
+            {sources.map((src, sIdx) =>
+              src.url ? (
+                <a
+                  key={`${src.document_id}_${sIdx}`}
+                  href={src.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="aq-source-chip"
+                >
+                  <span>
+                    {src.title}
+                    {src.section_heading ? ` · ${src.section_heading}` : ''}
+                  </span>
+                  <ExternalLink size={10} />
+                </a>
+              ) : (
+                <span key={`${src.document_id}_${sIdx}`} className="aq-source-chip">
+                  {src.title}
+                  {src.section_heading ? ` · ${src.section_heading}` : ''}
+                </span>
+              )
+            )}
+          </div>
+        )}
+      </div>
+    </details>
+  )
+}
+
+function CriticalWarnings({ warnings }) {
+  if (!Array.isArray(warnings) || warnings.length === 0) return null
+  return (
+    <div className="aq-critical-alert" role="note" aria-label="Important data warnings">
+      {warnings.map((w, idx) => (
+        <div key={idx} className="aq-critical-line">
+          <AlertTriangle size={13} />
+          <span>{formatINRInText(w)}</span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 function AssistantMessageView({ message }) {
   if (message.isStreaming) {
     return message.content ? (
@@ -95,43 +179,114 @@ function AssistantMessageView({ message }) {
 
   const view = presentAssistantMessage(message)
 
-  if (view.mode === 'concise') {
+  // Layout 1: Simple Educational Explanation
+  if (view.layout === 'education') {
     return (
       <div className="aq-concise-answer">
         <MarkdownContent text={view.bodyText} />
-        {view.riskItems.length > 0 && (
-          <div className="aq-risks-card" role="note" aria-label="Policy notice">
-            <div className="aq-block-title">
-              <ShieldAlert size={13} />
-              <span>Notice</span>
-            </div>
-            <ul className="aq-clean-list">
-              {view.riskItems.map((item, idx) => (
-                <li key={idx}>
-                  <InlineMarkdown text={item} />
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
+        <CriticalWarnings warnings={view.criticalWarnings} />
+        <CollapsibleSources
+          sources={view.sources}
+          freshnessTimestamp={view.freshnessTimestamp}
+          isStale={view.isStale}
+        />
       </div>
     )
   }
 
+  // Layout 2: Stock Snapshot (Price + Market Status + Brief Takeaway)
+  if (view.layout === 'snapshot') {
+    return (
+      <div className="aq-structured-answer">
+        {view.priceMetric && (
+          <section className="aq-snapshot-card" aria-label="Current Price Snapshot">
+            <div className="aq-takeaway-header">
+              <div className="aq-eyebrow">Latest Price Snapshot</div>
+              {view.marketStatus && (
+                <span className={`aq-market-badge ${view.marketStatus.toLowerCase() === 'open' ? 'is-open' : ''}`}>
+                  {view.marketStatus.toLowerCase() === 'open' ? 'Market Open' : 'Market Closed'}
+                </span>
+              )}
+            </div>
+            <div className={`aq-snapshot-price tone-${view.priceMetric.tone}`}>
+              <ToneIcon tone={view.priceMetric.tone} />
+              <span>{view.priceMetric.value}</span>
+            </div>
+            {view.takeaway && <p className="aq-takeaway-text">{view.takeaway}</p>}
+          </section>
+        )}
+
+        {view.metrics.length > 1 && (
+          <div className="aq-metrics-grid">
+            {view.metrics.slice(1, 5).map((item, idx) => (
+              <div key={idx} className={`aq-metric-card tone-${item.tone}`}>
+                <div className="aq-metric-label">
+                  <span>{item.label}</span>
+                  {item.isStale && <span className="aq-stale-badge">STALE</span>}
+                </div>
+                <div className="aq-metric-value">
+                  <ToneIcon tone={item.tone} />
+                  <span>{item.value}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <CriticalWarnings warnings={view.criticalWarnings} />
+
+        {(view.detailSections.length > 0 || view.analysisSteps.length > 0) && (
+          <details className="aq-details-accordion">
+            <summary className="aq-details-summary">
+              <span>More snapshot details</span>
+              <ChevronDown size={14} className="aq-details-chevron" />
+            </summary>
+            <div className="aq-details-body">
+              {view.detailSections.map((sec, sIdx) => (
+                <div key={sIdx} className="aq-detail-section">
+                  <MarkdownContent text={sec.content} />
+                </div>
+              ))}
+              {view.analysisSteps.length > 0 && (
+                <ul className="aq-steps-list">
+                  {view.analysisSteps.map((stepText, idx) => (
+                    <li key={idx}>{stepText}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </details>
+        )}
+
+        <CollapsibleSources
+          sources={view.sources}
+          freshnessTimestamp={view.freshnessTimestamp}
+          isStale={view.isStale}
+        />
+      </div>
+    )
+  }
+
+  // Layouts 3, 4, 5: Conclusion-First (Comparison, Prediction, Complex Analysis)
   return (
     <div className="aq-structured-answer">
-      {/* A. Quick Takeaway */}
-      {view.takeaway && (
+      {/* 1. Conclusion / Takeaway + Official Signal */}
+      {(view.takeaway || view.officialSignal) && (
         <section className="aq-takeaway-card" aria-label="Quick Takeaway">
-          <div className="aq-eyebrow">Quick Takeaway</div>
-          <p className="aq-takeaway-text">{view.takeaway}</p>
+          <div className="aq-takeaway-header">
+            <div className="aq-eyebrow">
+              {view.layout === 'comparison' ? 'Comparison Takeaway' : 'Quick Takeaway'}
+            </div>
+            <SignalPill decision={view.officialSignal} />
+          </div>
+          {view.takeaway && <p className="aq-takeaway-text">{view.takeaway}</p>}
         </section>
       )}
 
-      {/* B. Important Numbers (compact cards or multi-stock comparison table) */}
+      {/* 2. Key Numerical Facts (3-5 compact cards or side-by-side table) */}
       {Array.isArray(view.comparisonRows) && view.comparisonRows.length >= 2 ? (
-        <section className="aq-block-section" aria-label="Side-by-side comparison">
-          <div className="aq-eyebrow">Important Numbers</div>
+        <section className="aq-block-section" aria-label="Stock comparison">
+          <div className="aq-eyebrow">Key Figures Side by Side</div>
           <div className="aq-compare-wrap">
             <table className="aq-compare-table">
               <thead>
@@ -165,9 +320,8 @@ function AssistantMessageView({ message }) {
                           : '—'}
                       </td>
                       <td>
-                        <span className={`aq-signal-pill tone-${row.decision?.toLowerCase() || 'neutral'}`}>
-                          {row.decision || '—'}
-                        </span>
+                        <SignalPill decision={row.decision} />
+                        {!row.decision && '—'}
                       </td>
                       <td>{row.rsi_14 != null ? row.rsi_14.toFixed(1) : '—'}</td>
                       <td>{row.pe_ratio != null ? row.pe_ratio.toFixed(1) : '—'}</td>
@@ -198,7 +352,7 @@ function AssistantMessageView({ message }) {
         </section>
       ) : null}
 
-      {/* C. What This Means */}
+      {/* 3. Brief Plain-English Meaning */}
       {view.meaningItems.length > 0 && (
         <section className="aq-block-section aq-meaning-box" aria-label="What This Means">
           <div className="aq-eyebrow">What This Means</div>
@@ -212,24 +366,32 @@ function AssistantMessageView({ message }) {
         </section>
       )}
 
-      {/* D. Risks to Consider */}
+      {/* Material Stale / Missing / Outage / Policy Warnings ALWAYS visible */}
+      <CriticalWarnings warnings={view.criticalWarnings} />
+
+      {/* 4. Collapsed-by-default Progressive Disclosure: Risks & Limitations */}
       {view.riskItems.length > 0 && (
-        <section className="aq-risks-card" aria-label="Risks to Consider">
-          <div className="aq-block-title">
-            <AlertTriangle size={13} />
-            <span>Risks to Consider</span>
+        <details className="aq-details-accordion aq-risks-accordion">
+          <summary className="aq-details-summary">
+            <span className="aq-summary-label">
+              <ShieldAlert size={13} />
+              <span>Risks &amp; model limitations ({view.riskItems.length})</span>
+            </span>
+            <ChevronDown size={14} className="aq-details-chevron" />
+          </summary>
+          <div className="aq-details-body">
+            <ul className="aq-clean-list">
+              {view.riskItems.map((item, idx) => (
+                <li key={idx}>
+                  <InlineMarkdown text={item} />
+                </li>
+              ))}
+            </ul>
           </div>
-          <ul className="aq-clean-list">
-            {view.riskItems.map((item, idx) => (
-              <li key={idx}>
-                <InlineMarkdown text={item} />
-              </li>
-            ))}
-          </ul>
-        </section>
+        </details>
       )}
 
-      {/* E. Detailed Analysis (collapsed by default for progressive disclosure) */}
+      {/* 5. Collapsed-by-default Progressive Disclosure: Detailed Technical Analysis */}
       {(view.detailSections.length > 0 || view.analysisSteps.length > 0) && (
         <details className="aq-details-accordion">
           <summary className="aq-details-summary">
@@ -257,17 +419,12 @@ function AssistantMessageView({ message }) {
         </details>
       )}
 
-      {/* F. Data Freshness Badge (when timestamp/stale applies) */}
-      {(view.freshnessTimestamp || view.isStale) && (
-        <div className={`aq-freshness-row ${view.isStale ? 'is-stale' : ''}`}>
-          <Clock size={11} />
-          <span>
-            {view.isStale
-              ? `Delayed / Stale data (${view.freshnessTimestamp || 'check date'})`
-              : `Data as of ${formatINRInText(view.freshnessTimestamp)}`}
-          </span>
-        </div>
-      )}
+      {/* 6. Collapsed-by-default Progressive Disclosure: Sources & Freshness */}
+      <CollapsibleSources
+        sources={view.sources}
+        freshnessTimestamp={view.freshnessTimestamp}
+        isStale={view.isStale}
+      />
     </div>
   )
 }
@@ -422,7 +579,9 @@ export default function AskQuantEdgePanel({
     setInput(e.target.value)
     const el = e.target
     el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, 120)}px`
+    const nextHeight = Math.min(el.scrollHeight, 120)
+    el.style.height = `${nextHeight}px`
+    el.style.overflowY = el.scrollHeight > 120 ? 'auto' : 'hidden'
   }
 
   const sendMessage = async (promptText) => {
@@ -434,6 +593,7 @@ export default function AskQuantEdgePanel({
     setInput('')
     if (composerInputRef?.current) {
       composerInputRef.current.style.height = 'auto'
+      composerInputRef.current.style.overflowY = 'hidden'
     }
 
     const tempUserId = `user_${Date.now()}`
@@ -791,38 +951,6 @@ export default function AskQuantEdgePanel({
               ) : (
                 <div className="aq-assistant-card">
                   <AssistantMessageView message={m} />
-
-                  {/* Clickable RAG citations */}
-                  {!m.isStreaming && Array.isArray(m.sources) && m.sources.length > 0 && (
-                    <div className="aq-sources-row" aria-label="Knowledge sources">
-                      <span className="aq-sources-label">
-                        <BookOpen size={11} />
-                        <span>Sources:</span>
-                      </span>
-                      {m.sources.map((src, sIdx) =>
-                        src.url ? (
-                          <a
-                            key={`${src.document_id}_${sIdx}`}
-                            href={src.url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="aq-source-chip"
-                          >
-                            <span>
-                              {src.title}
-                              {src.section_heading ? ` · ${src.section_heading}` : ''}
-                            </span>
-                            <ExternalLink size={10} />
-                          </a>
-                        ) : (
-                          <span key={`${src.document_id}_${sIdx}`} className="aq-source-chip">
-                            {src.title}
-                            {src.section_heading ? ` · ${src.section_heading}` : ''}
-                          </span>
-                        )
-                      )}
-                    </div>
-                  )}
 
                   {/* Follow-up suggestions on latest reply */}
                   {!m.isStreaming &&

@@ -1,4 +1,4 @@
-/* Pure formatting, Markdown AST parsing, & hierarchical answer-presentation utilities */
+/* Pure formatting, Markdown AST parsing, & context-sensitive hierarchical presentation */
 
 const inrFormatter = new Intl.NumberFormat('en-IN', {
   minimumFractionDigits: 2,
@@ -158,18 +158,31 @@ function getToneFromValue(val) {
   return 'neutral'
 }
 
-function buildCompactMetrics(keyFacts, comparisonRows) {
+function splitSentences(text, maxCount = 3) {
+  const clean = stripRawMarkdown(text).replace(/\s+/g, ' ').trim()
+  if (!clean) return ''
+  const parts = clean.match(/[^.!?]+[.!?]+/g) || [clean]
+  return formatINRInText(parts.slice(0, maxCount).join(' ').trim())
+}
+
+function extractCompactFacts(keyFacts, comparisonRows, rawText) {
   const seenLabels = new Set()
   const metrics = []
+  let officialSignal = null
+  let marketStatus = null
+  let priceMetric = null
 
   const singleRow = Array.isArray(comparisonRows) && comparisonRows.length === 1 ? comparisonRows[0] : null
   if (singleRow) {
+    if (singleRow.decision) officialSignal = singleRow.decision
     const candidates = [
       { label: 'Current Price', value: singleRow.current_price != null ? formatINR(singleRow.current_price) : null },
-      { label: 'QuantEdge Signal', value: singleRow.decision || null },
-      { label: 'Predicted Price', value: singleRow.predicted_price != null ? formatINR(singleRow.predicted_price) : null },
       {
-        label: 'Predicted Return',
+        label: 'Predicted Target',
+        value: singleRow.predicted_price != null ? formatINR(singleRow.predicted_price) : null,
+      },
+      {
+        label: 'Expected Move',
         value:
           singleRow.predicted_return_pct != null
             ? `${singleRow.predicted_return_pct >= 0 ? '+' : ''}${Number(singleRow.predicted_return_pct).toFixed(2)}%`
@@ -181,7 +194,9 @@ function buildCompactMetrics(keyFacts, comparisonRows) {
     for (const c of candidates) {
       if (c.value && !seenLabels.has(c.label)) {
         seenLabels.add(c.label)
-        metrics.push({ ...c, tone: getToneFromValue(c.value), isStale: Boolean(singleRow.is_stale) })
+        const entry = { ...c, tone: getToneFromValue(c.value), isStale: Boolean(singleRow.is_stale) }
+        metrics.push(entry)
+        if (c.label === 'Current Price') priceMetric = entry
       }
     }
   }
@@ -189,38 +204,44 @@ function buildCompactMetrics(keyFacts, comparisonRows) {
   for (const fact of keyFacts || []) {
     if (!fact || !fact.label || !fact.value) continue
     if (fact.label.includes('Price')) {
-      const lbl = `${fact.symbol || ''} Price`.trim()
+      const mStatus = fact.label.match(/\(([^)]+)\)/)
+      if (mStatus) marketStatus = mStatus[1]
+      const lbl = 'Current Price'
       if (!seenLabels.has(lbl)) {
         seenLabels.add(lbl)
-        metrics.push({
+        const entry = {
           label: lbl,
           value: formatINRInText(fact.value),
           timestamp: fact.timestamp,
           isStale: Boolean(fact.is_stale),
           tone: getToneFromValue(fact.value),
-        })
+        }
+        metrics.push(entry)
+        priceMetric = entry
       }
     } else if (fact.label.includes('Signal')) {
       const mDec = fact.value.match(/^(BUY|SELL|HOLD)/)
-      if (mDec && !seenLabels.has('QuantEdge Signal')) {
-        seenLabels.add('QuantEdge Signal')
-        metrics.push({
-          label: 'QuantEdge Signal',
-          value: mDec[1],
-          timestamp: fact.timestamp,
-          isStale: Boolean(fact.is_stale),
-          tone: getToneFromValue(mDec[1]),
-        })
-      }
+      if (mDec) officialSignal = mDec[1]
       const mTarget = fact.value.match(/Target\s*(₹[0-9,.]+)\s*\(([+-]?[0-9.]+%)\)/)
-      if (mTarget && !seenLabels.has('Next-Day Forecast')) {
-        seenLabels.add('Next-Day Forecast')
+      if (mTarget && !seenLabels.has('Predicted Target')) {
+        seenLabels.add('Predicted Target')
         metrics.push({
-          label: 'Next-Day Forecast',
+          label: 'Predicted Target',
           value: `${formatINRInText(mTarget[1])} (${mTarget[2]})`,
           timestamp: fact.timestamp,
           isStale: Boolean(fact.is_stale),
           tone: getToneFromValue(mTarget[2]),
+        })
+      }
+      const mScore = fact.value.match(/Score\s*([0-9.]+%)/)
+      if (mScore && !seenLabels.has('Signal Score')) {
+        seenLabels.add('Signal Score')
+        metrics.push({
+          label: 'Signal Score',
+          value: mScore[1],
+          timestamp: fact.timestamp,
+          isStale: Boolean(fact.is_stale),
+          tone: 'neutral',
         })
       }
     } else if (fact.label.includes('Indicators')) {
@@ -245,7 +266,7 @@ function buildCompactMetrics(keyFacts, comparisonRows) {
           tone: 'neutral',
         })
       }
-    } else if (!seenLabels.has(fact.label) && metrics.length < 6) {
+    } else if (!seenLabels.has(fact.label) && metrics.length < 5) {
       seenLabels.add(fact.label)
       metrics.push({
         label: fact.label,
@@ -257,17 +278,21 @@ function buildCompactMetrics(keyFacts, comparisonRows) {
     }
   }
 
-  return metrics.slice(0, 6)
+  // Fallback signal extraction if structured text mentions official decision without key_fact
+  if (!officialSignal && rawText) {
+    const m = rawText.match(/\bQuantEdge\b[^.!?\n]{0,40}\b(BUY|SELL|HOLD)\b/i)
+    if (m) officialSignal = m[1].toUpperCase()
+  }
+
+  return {
+    metrics: metrics.slice(0, 5),
+    officialSignal,
+    marketStatus,
+    priceMetric,
+  }
 }
 
-function splitSentences(text, maxCount = 3) {
-  const clean = stripRawMarkdown(text).replace(/\s+/g, ' ').trim()
-  if (!clean) return ''
-  const parts = clean.match(/[^.!?]+[.!?]+/g) || [clean]
-  return formatINRInText(parts.slice(0, maxCount).join(' ').trim())
-}
-
-const CONCISE_INTENTS = new Set([
+const EDUCATIONAL_INTENTS = new Set([
   'general_education',
   'technical_analysis_concept',
   'fundamental_concept',
@@ -285,28 +310,78 @@ export function presentAssistantMessage(message) {
   const warnings = Array.isArray(sc.warnings) ? sc.warnings : []
   const sources = Array.isArray(message?.sources) ? message.sources : []
 
-  const metrics = buildCompactMetrics(keyFacts, comparisonRows)
-  const isConciseEducational =
-    CONCISE_INTENTS.has(intent) && metrics.length === 0 && comparisonRows.length < 2
+  const { metrics, officialSignal, marketStatus, priceMetric } = extractCompactFacts(
+    keyFacts,
+    comparisonRows,
+    rawText
+  )
 
-  if (isConciseEducational) {
-    return {
-      mode: 'concise',
-      bodyText: rawText,
-      metrics: [],
-      comparisonRows: [],
-      takeaway: '',
-      meaningItems: [],
-      riskItems: warnings.filter((w) => w.toLowerCase().includes('policy')),
-      detailSections: sections,
-      analysisSteps,
-      sources,
-      freshnessTimestamp: null,
-      isStale: false,
-      staleWarnings: [],
+  // Material warnings: always keep stale data, missing fields, outages, or policy notices visible
+  const criticalWarnings = []
+  for (const w of warnings) {
+    if (/(stale|behind expected trading|unavailable|missing|failed|outage|policy guardrail)/i.test(w)) {
+      if (!criticalWarnings.includes(w)) criticalWarnings.push(w)
     }
   }
 
+  const firstTs = (keyFacts.find((f) => f?.timestamp) || {}).timestamp || null
+  const isStale =
+    keyFacts.some((f) => Boolean(f?.is_stale)) ||
+    comparisonRows.some((r) => Boolean(r?.is_stale))
+
+  // Layout 1: Educational / Concept answer (simple explanation + example, no dashboard bloat)
+  if (EDUCATIONAL_INTENTS.has(intent) && metrics.length === 0 && comparisonRows.length < 2) {
+    let exampleText = ''
+    const exMatch = rawText.match(/(?:^|\n)\s*(?:\*\*Example:?\*\*|Example:|For example[:,]?)\s*([^\n]+(?:\n(?![#*-\d]).+)*)/i)
+    if (exMatch) {
+      exampleText = stripRawMarkdown(exMatch[1]).trim()
+    }
+    return {
+      layout: 'education',
+      bodyText: rawText,
+      exampleText,
+      officialSignal: null,
+      marketStatus: null,
+      takeaway: '',
+      metrics: [],
+      comparisonRows: [],
+      meaningItems: [],
+      riskItems: [],
+      criticalWarnings,
+      detailSections: [],
+      analysisSteps,
+      sources,
+      freshnessTimestamp: firstTs,
+      isStale,
+    }
+  }
+
+  // Layout 2: Stock Snapshot (clean price + market status card + 1-2 line takeaway)
+  if (intent === 'stock_snapshot' && comparisonRows.length < 2) {
+    const takeaway = splitSentences(rawText, 2)
+    const detailSections =
+      rawText.length > 260 ? [{ heading: 'Full Market Snapshot Details', content: rawText }] : []
+    return {
+      layout: 'snapshot',
+      bodyText: rawText,
+      officialSignal,
+      marketStatus: marketStatus || 'market status unverified',
+      priceMetric,
+      takeaway,
+      metrics: metrics.slice(0, 4),
+      comparisonRows: [],
+      meaningItems: [],
+      riskItems: [],
+      criticalWarnings,
+      detailSections,
+      analysisSteps,
+      sources,
+      freshnessTimestamp: firstTs,
+      isStale,
+    }
+  }
+
+  // Classify parsed sections into Conclusion/Takeaway, What This Means, Risks (collapsible), Detailed (collapsible)
   let takeaway = ''
   const meaningItems = []
   const riskItems = []
@@ -327,7 +402,7 @@ export function presentAssistantMessage(message) {
       for (const b of bullets) {
         if (/(risk|does not guarantee|uncertainty|caution|prolonged|not a calibrated|limit)/i.test(b)) {
           if (riskItems.length < 4) riskItems.push(b)
-        } else if (meaningItems.length < 4) {
+        } else if (meaningItems.length < 3) {
           meaningItems.push(b)
         }
       }
@@ -339,7 +414,7 @@ export function presentAssistantMessage(message) {
         .split('\n')
         .map((l) => l.trim().replace(/^[-*•]\s+/, ''))
         .filter((l) => l.length > 0 && !/not\s+implemented/i.test(l))
-      for (const b of bullets.slice(0, 3)) {
+      for (const b of bullets.slice(0, 4)) {
         if (riskItems.length < 4) riskItems.push(b)
       }
     } else {
@@ -359,20 +434,17 @@ export function presentAssistantMessage(message) {
     if (paragraphs[0]) {
       takeaway = splitSentences(paragraphs[0], 3)
     } else if (metrics.length > 0) {
-      const priceM = metrics.find((m) => m.label.includes('Price'))
-      const sigM = metrics.find((m) => m.label === 'QuantEdge Signal')
-      const predM = metrics.find((m) => m.label === 'Next-Day Forecast' || m.label === 'Predicted Price')
+      const priceM = metrics.find((m) => m.label === 'Current Price')
+      const predM = metrics.find((m) => m.label === 'Predicted Target')
       const rsiM = metrics.find((m) => m.label === 'RSI (14)')
       const parts = []
-      if (sigM && priceM) parts.push(`Currently trading at ${priceM.value} with a QuantEdge ${sigM.value} signal.`)
+      if (officialSignal && priceM) parts.push(`Trading near ${priceM.value} with an official QuantEdge ${officialSignal} signal.`)
       else if (priceM) parts.push(`Latest recorded price is ${priceM.value}.`)
-      if (predM) parts.push(`Next-day forecast stands at ${predM.value}.`)
-      if (rsiM) parts.push(`RSI (14) is ${rsiM.value}.`)
+      if (predM) parts.push(`Next-day forecast is ${predM.value}.`)
+      if (rsiM) parts.push(`RSI (14) stands at ${rsiM.value}.`)
       takeaway = parts.join(' ')
     }
-    if (!takeaway) {
-      takeaway = splitSentences(rawText, 3)
-    }
+    if (!takeaway) takeaway = splitSentences(rawText, 3)
   }
 
   if (meaningItems.length === 0 && rawText) {
@@ -389,38 +461,78 @@ export function presentAssistantMessage(message) {
     }
   }
 
-  const staleWarnings = []
-  for (const w of warnings) {
-    if (/(stale|behind expected trading|unavailable|policy guardrail)/i.test(w)) {
-      staleWarnings.push(w)
-      if (!riskItems.some((r) => stripRawMarkdown(r) === w)) {
-        riskItems.push(w)
-      }
+  // Fallback detailed breakdown when raw response had long prose without section splits
+  const resolvedDetails =
+    detailSections.length > 0
+      ? detailSections
+      : rawText.length > 260
+      ? [{ heading: 'Full Research Breakdown', content: rawText }]
+      : []
+
+  // Layout 3: Stock Comparison
+  if (intent === 'stock_comparison' || comparisonRows.length >= 2) {
+    const missingNotes = comparisonRows
+      .filter((r) => Array.isArray(r.missing_fields) && r.missing_fields.length > 0)
+      .map((r) => `${r.symbol} missing: ${r.missing_fields.join(', ')}`)
+    for (const mn of missingNotes) {
+      if (!criticalWarnings.includes(mn)) criticalWarnings.push(mn)
+    }
+    return {
+      layout: 'comparison',
+      bodyText: rawText,
+      officialSignal: null,
+      marketStatus: null,
+      takeaway,
+      metrics: [],
+      comparisonRows,
+      meaningItems: meaningItems.slice(0, 3),
+      riskItems,
+      criticalWarnings,
+      detailSections: resolvedDetails,
+      analysisSteps,
+      sources,
+      freshnessTimestamp: firstTs,
+      isStale,
     }
   }
 
-  const firstTs = (keyFacts.find((f) => f?.timestamp) || {}).timestamp || null
-  const isStale = keyFacts.some((f) => Boolean(f?.is_stale)) || comparisonRows.some((r) => Boolean(r?.is_stale))
-  const hasRichDetails = detailSections.length > 0 || (sections.length === 0 && rawText.length > 280)
+  // Layout 4: Prediction Explanation
+  if (intent === 'prediction_explanation') {
+    return {
+      layout: 'prediction',
+      bodyText: rawText,
+      officialSignal,
+      marketStatus,
+      takeaway,
+      metrics: metrics.slice(0, 5),
+      comparisonRows: [],
+      meaningItems: meaningItems.slice(0, 3),
+      riskItems,
+      criticalWarnings,
+      detailSections: resolvedDetails,
+      analysisSteps,
+      sources,
+      freshnessTimestamp: firstTs,
+      isStale,
+    }
+  }
 
+  // Layout 5: Complex Stock / Indicator / Multi-stock Analysis
   return {
-    mode: metrics.length > 0 || comparisonRows.length >= 2 || sections.length >= 2 ? 'structured' : 'concise',
+    layout: 'complex',
     bodyText: rawText,
+    officialSignal,
+    marketStatus,
     takeaway,
-    metrics,
-    comparisonRows,
-    meaningItems: meaningItems.slice(0, 4),
-    riskItems: riskItems.slice(0, 4),
-    detailSections:
-      detailSections.length > 0
-        ? detailSections
-        : hasRichDetails
-        ? [{ heading: 'Full Research Breakdown', content: rawText }]
-        : [],
+    metrics: metrics.slice(0, 5),
+    comparisonRows: [],
+    meaningItems: meaningItems.slice(0, 3),
+    riskItems,
+    criticalWarnings,
+    detailSections: resolvedDetails,
     analysisSteps,
     sources,
     freshnessTimestamp: firstTs,
     isStale,
-    staleWarnings,
   }
 }

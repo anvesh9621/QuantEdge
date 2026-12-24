@@ -663,6 +663,7 @@ body {
   height: 100%;
   min-height: 0;
   width: 100%;
+  overflow: hidden;
   background: #0e131e;
 }
 
@@ -863,14 +864,16 @@ body {
 }
 
 .aq-messages {
-  flex: 1;
+  flex: 1 1 0%;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 14px;
+  overscroll-behavior: contain;
+  scroll-behavior: smooth;
+  padding: 15px 14px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
 
 .aq-messages::-webkit-scrollbar {
@@ -948,13 +951,13 @@ body {
 }
 
 .aq-assistant-card {
-  padding: 12px 13px;
+  padding: 13px 14px;
   border-radius: 12px;
   background: #131926;
   border: 1px solid #222c40;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 11px;
 }
 
 .aq-thinking-row {
@@ -997,29 +1000,85 @@ body {
 .aq-concise-answer {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 .aq-eyebrow {
-  font-size: 0.66rem;
+  font-size: 0.67rem;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: var(--text-secondary);
-  margin-bottom: 4px;
+  color: #93a0b4;
+  margin-bottom: 5px;
 }
 
 .aq-takeaway-card {
-  padding: 10px 11px;
-  border-radius: 9px;
-  background: rgba(0, 200, 5, 0.06);
-  border: 1px solid rgba(0, 200, 5, 0.22);
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: rgba(0, 200, 5, 0.07);
+  border: 1px solid rgba(0, 200, 5, 0.24);
+}
+
+.aq-takeaway-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.aq-takeaway-header .aq-eyebrow {
+  margin-bottom: 0;
+}
+
+.aq-snapshot-card {
+  padding: 12px 13px;
+  border-radius: 10px;
+  background: #0f1624;
+  border: 1px solid #243047;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.aq-market-badge {
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(139, 149, 165, 0.14);
+  color: #b4bfd0;
+}
+
+.aq-market-badge.is-open {
+  background: rgba(0, 200, 5, 0.14);
+  color: var(--color-up);
+}
+
+.aq-snapshot-price {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: #f3f6fc;
+}
+
+.aq-snapshot-price.tone-positive {
+  color: var(--color-up);
+}
+
+.aq-snapshot-price.tone-negative {
+  color: var(--color-down);
 }
 
 .aq-takeaway-text {
-  font-size: 0.86rem;
-  line-height: 1.5;
-  color: var(--text-primary);
+  font-size: 0.87rem;
+  line-height: 1.54;
+  color: #f1f5fb;
   margin: 0;
 }
 
@@ -1031,26 +1090,26 @@ body {
 .aq-metrics-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px;
+  gap: 8px;
 }
 
 .aq-metric-card {
-  padding: 8px 10px;
-  border-radius: 8px;
+  padding: 9px 11px;
+  border-radius: 9px;
   background: #0d121c;
-  border: 1px solid #20293b;
+  border: 1px solid #202a3d;
 }
 
 .aq-metric-card.tone-positive {
-  border-color: rgba(0, 200, 5, 0.3);
+  border-color: rgba(0, 200, 5, 0.32);
 }
 
 .aq-metric-card.tone-negative {
-  border-color: rgba(255, 80, 0, 0.32);
+  border-color: rgba(255, 80, 0, 0.34);
 }
 
 .aq-metric-card.tone-warning {
-  border-color: rgba(250, 205, 0, 0.35);
+  border-color: rgba(250, 205, 0, 0.36);
 }
 
 .aq-metric-label {
@@ -1058,21 +1117,51 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  font-size: 0.66rem;
-  color: var(--text-secondary);
+  font-size: 0.65rem;
+  color: #8f9bb0;
   text-transform: uppercase;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.04em;
 }
 
 .aq-metric-value {
-  margin-top: 3px;
+  margin-top: 4px;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   font-family: var(--font-mono);
-  font-size: 0.82rem;
-  font-weight: 600;
-  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.89rem;
+  font-weight: 700;
+  color: #f3f6fc;
+}
+
+.aq-critical-alert {
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: rgba(250, 205, 0, 0.08);
+  border: 1px solid rgba(250, 205, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.aq-critical-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 0.76rem;
+  line-height: 1.45;
+  color: #f7d959;
+}
+
+.aq-summary-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.aq-risks-accordion {
+  border-color: rgba(250, 205, 0, 0.25);
 }
 
 .aq-metric-card.tone-positive .aq-metric-value {
@@ -1292,10 +1381,15 @@ body {
 }
 
 .aq-signal-pill {
-  padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 0.66rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-family: var(--font-mono);
+  font-size: 0.67rem;
   font-weight: 700;
+  letter-spacing: 0.03em;
 }
 
 .aq-signal-pill.tone-buy {
@@ -1440,17 +1534,17 @@ a.aq-source-chip:hover {
 .aq-textarea {
   flex: 1;
   resize: none;
-  min-height: 36px;
+  min-height: 38px;
   max-height: 120px;
-  overflow-y: auto;
+  overflow-y: hidden;
   background: #0a0e16;
   border: 1px solid #2a344b;
   border-radius: 10px;
-  padding: 8px 11px;
+  padding: 8px 12px;
   color: var(--text-primary);
   font-family: var(--font-base);
   font-size: 0.85rem;
-  line-height: 1.4;
+  line-height: 20px;
 }
 
 .aq-send-btn {
